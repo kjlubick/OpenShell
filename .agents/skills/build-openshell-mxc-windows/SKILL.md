@@ -89,10 +89,9 @@ environment replacement; it must not acknowledge files it did not install.
 
 Preserve main's shared outer-fence evidence contract. At the user's explicit
 request, MXC temporarily asserts the required guarantees for Windows-branch
-parity testing. These MXC-only assertions are stubs, not verified enforcement:
-broad host loopback and unverified live revocation remain known gaps. Keep the
-TODOs and unverified audit mechanism visible; never report passing E2E as proof
-that these gaps are closed. A supported PSEC host alone does not close them.
+parity testing. Keep the temporary assertions and unverified audit mechanism
+visible. Native MXC restricts egress to the shared supervisor endpoint. Passing
+E2E on a supported PSEC host leaves native live revocation unqualified.
 
 ## Current Repository Shape
 
@@ -448,9 +447,10 @@ E2E has no mock mode and rejects `OPENSHELL_MXC_MOCK_WXC=1`. Unit-test mocks
 are not E2E coverage. Every selected scenario must pass for a successful exit;
 any skip reports `INCOMPLETE` and exits non-zero. Do not broaden the temporary
 MXC network-assertion waiver to other audit or authentication checks. Real
-runtime scenarios require native ProcessContainer PSEC egress
-filtering and ingress host-loopback support. `wxc-exec --probe` is authoritative,
-not the Windows build number. All-skipped real runs are not passes. Separate
+runtime scenarios require native ProcessContainer PSEC directional filtering
+and identity-less loopback support for the single-port proxy. Use
+`wxc-exec --probe` and the `host-service` scenario to qualify the host. All-skipped real runs are not
+passes. Separate
 test-internal `SKIP` messages from Cargo's passed count in the real integration
 suite, and report a verified unsupported-host rejection independently from
 positive admission coverage.
@@ -480,14 +480,10 @@ fixture permits unavailable CRL information using best-effort Schannel revocatio
 for the ephemeral private CA; this is not revocation qualification. This
 scenario is not part of the default offline-capable E2E scenarios.
 
-The default `host-service` scenario runs the HTTP fixture on host `127.0.0.1`
-and a dynamic port, then checks two nonce-bound replies from direct curl requests
-inside MXC. Host-side readiness and request proofs stay outside the workload's
-writable directory. The service is stopped even after failed runs. Use
-`-Scenario host-service` for focused checks. No Internet access, LAN address, or
-firewall modification is required. A failed host health check or workload
-request fails the test. This verifies direct localhost connectivity; retain
-the existing shared proxy SSRF controls.
+The default `host-service` scenario registers an HTTP fixture on a dynamic
+host loopback port. Inside MXC, it checks the nonce from the allowed `/health`
+request, an HTTP 403 for `/unlisted`, and a blocked direct connection to the
+service port. Use `-Scenario host-service` for focused offline coverage.
 
 The default `gateway-kill` and `gateway-restart` scenarios cover gateway loss.
 `gateway-kill` hard-kills the gateway and requires every sandbox process under it

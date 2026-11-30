@@ -35,9 +35,10 @@ impl WorkloadProxyTcpConnection {
     }
 }
 
-/// Resolve the unique owning process from the Windows kernel TCP table.
-pub fn resolve_connection_owner(workload: SocketAddr, proxy: SocketAddr) -> Result<(PathBuf, u32)> {
+/// Find the executable path for the workload side of a proxy connection.
+pub fn resolve_connection_owner(workload: SocketAddr, proxy: SocketAddr) -> Result<PathBuf> {
     resolve_tcp_peer_identity(WorkloadProxyTcpConnection::new(workload, proxy))
+        .map(|(path, _)| path)
 }
 
 struct ProcessHandle(HANDLE);
@@ -264,6 +265,9 @@ fn table_rows<T: Copy>(
     Ok(rows)
 }
 
+// The TCP table supplies a PID. Ask Windows for the full executable path so
+// the proxy can check the file's hash. If Windows can't query the process,
+// for example because it already exited, identity resolution fails.
 fn process_image_path(pid: u32) -> Result<PathBuf> {
     // SAFETY: The access mask and PID are plain values; the returned handle is
     // immediately placed under an RAII guard.

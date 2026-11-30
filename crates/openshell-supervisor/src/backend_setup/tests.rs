@@ -627,8 +627,9 @@ fn standard_setup_decodes_native_descriptor_and_preserves_vm_identity() {
 }
 
 #[cfg(target_os = "windows")]
-#[test]
-fn mxc_setup_preserves_admitted_identity_and_constructs_only_mxc() {
+#[tokio::test]
+async fn mxc_setup_preserves_admitted_identity_and_constructs_only_mxc() {
+    use openshell_mxc_boundary::launch::MxcControlRoutingTag;
     use openshell_sandbox_backend::boundary_protocol::{
         SandboxRuntimeDescriptor, SandboxTlsClientConfig, SandboxTransport,
     };
@@ -659,10 +660,11 @@ fn mxc_setup_preserves_admitted_identity_and_constructs_only_mxc() {
     let launch = openshell_mxc_boundary::launch::MxcLaunchDescriptor {
         runtime: descriptor,
         proxy: openshell_mxc_boundary::launch::MxcProxyConfig {
-            bind_addr: "127.0.0.1:3128".parse().unwrap(),
+            bind_addr: "127.0.0.1:1".parse().unwrap(),
             authorization: "Basic test-generation-token".into(),
-            workload_binary: "C:/Windows/System32/cmd.exe".into(),
+            host_services: BTreeMap::new(),
         },
+        control_routing_tag: MxcControlRoutingTag::generate(),
     };
     let descriptor = BackendDescriptor {
         backend_name: openshell_mxc_boundary::BACKEND_NAME.into(),
@@ -673,6 +675,30 @@ fn mxc_setup_preserves_admitted_identity_and_constructs_only_mxc() {
         openshell_mxc_boundary::BACKEND_NAME
     );
     assert!(mxc::MxcBackendSetup.decode(b"{}").is_err());
+    let mut invalid_launch = launch.clone();
+    invalid_launch.proxy.bind_addr.set_port(3128);
+    assert!(
+        mxc::MxcBackendSetup
+            .decode(&serde_json::to_vec(&invalid_launch).unwrap())
+            .is_err()
+    );
+    invalid_launch.proxy.bind_addr = launch.proxy.bind_addr;
+    invalid_launch.runtime.host_gateway_ip = Some(std::net::Ipv4Addr::LOCALHOST.into());
+    assert!(
+        mxc::MxcBackendSetup
+            .decode(&serde_json::to_vec(&invalid_launch).unwrap())
+            .is_err()
+    );
+    let mut legacy = serde_json::to_value(&launch).unwrap();
+    legacy
+        .as_object_mut()
+        .unwrap()
+        .remove("control_routing_tag");
+    assert!(
+        mxc::MxcBackendSetup
+            .decode(&serde_json::to_vec(&legacy).unwrap())
+            .is_err()
+    );
     let selected = SelectedBackend::select(
         &mxc::MxcBackendSetup,
         descriptor.clone(),
@@ -683,6 +709,13 @@ fn mxc_setup_preserves_admitted_identity_and_constructs_only_mxc() {
     .unwrap();
     assert!(selected.vm_policy_identity().is_none());
     assert_eq!(selected.identity.workload_identity, identity());
+    assert_eq!(
+        selected
+            .discover_policy(SessionBearerTokenSlot::empty())
+            .await
+            .unwrap(),
+        (None, false)
+    );
     let built = selected.prepared.build(setup.services()).unwrap();
     assert_eq!(
         built.backend.backend_name(),
@@ -697,22 +730,26 @@ fn mxc_setup_preserves_admitted_identity_and_constructs_only_mxc() {
     );
     let proxy = built.proxy_listener.unwrap();
     assert_eq!(proxy.bind_addr, launch.proxy.bind_addr);
-    assert_eq!(proxy.authorization.as_ref(), launch.proxy.authorization);
+    assert_eq!(proxy.authorization, launch.proxy.authorization);
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
     let (server, peer) = listener.accept().unwrap();
-    let socket_identity = (proxy.identity_resolver)(peer, server.local_addr().unwrap()).unwrap();
+    let socket_identity = proxy
+        .identity_resolver
+        .resolve(peer, server.local_addr().unwrap())
+        .unwrap();
     assert_eq!(
         std::fs::canonicalize(&socket_identity.executable.path).unwrap(),
         std::fs::canonicalize(std::env::current_exe().unwrap()).unwrap()
     );
     assert!(socket_identity.executable.digest.is_some());
-    assert_ne!(
-        socket_identity.executable.path,
-        launch.proxy.workload_binary
+    // An unresolved socket owner must fail closed.
+    assert!(
+        proxy
+            .identity_resolver
+            .resolve(peer, "127.0.0.1:0".parse().unwrap())
+            .is_err()
     );
-    // A missing connection must fail closed instead of using the launch binary.
-    assert!((proxy.identity_resolver)(peer, "127.0.0.1:0".parse().unwrap()).is_err());
     drop(client);
     drop(server);
 

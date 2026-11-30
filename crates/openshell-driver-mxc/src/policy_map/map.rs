@@ -167,9 +167,9 @@ fn build_split_mxc_config(
             "The host proxy receives the trimmed policy and enforces network rules.",
         );
     }
-    // Direct Internet egress is denied. Proxy-aware clients can reach only the
-    // OpenShell proxy (and other host loopback listeners) through 127.0.0.1.
-    if proxy_supported && proxy_addr.ip() != IpAddr::from([127, 0, 0, 1]) {
+    let valid_proxy_addr =
+        proxy_addr.ip() == IpAddr::from([127, 0, 0, 1]) && proxy_addr.port() != 0;
+    if proxy_supported && !valid_proxy_addr {
         add_loss(
             items,
             "proxy_redirect",
@@ -182,17 +182,6 @@ fn build_split_mxc_config(
             "The proxy environment cannot be emitted safely; use a 127.0.0.1:PORT address.",
         );
     }
-    let network = json!({
-        "egress": {
-            "default": "deny",
-            "allow": [{"to": [{"cidr": "127.0.0.1/32"}]}],
-        },
-        "ingress": {
-            "default": "allow",
-            "hostLoopback": "allow",
-        },
-    });
-
     let mut config = json!({
         "version": DEFAULT_MXC_VERSION,
         "containerId": opts.container_id,
@@ -203,8 +192,14 @@ fn build_split_mxc_config(
         },
         "process": process,
         "filesystem": filesystem,
-        "network": network,
+        "network": {
+            "egress": { "default": "deny" },
+            "ingress": { "default": "deny", "hostLoopback": "deny" },
+        },
     });
+    if proxy_supported && valid_proxy_addr {
+        crate::mxc::apply_proxy_network(&mut config, proxy_addr);
+    }
     if let Some(ui) = map_ui(policy.ui.as_ref(), &opts.containment, items) {
         config["ui"] = ui;
     }

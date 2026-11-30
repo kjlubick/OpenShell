@@ -43,10 +43,10 @@ Windows supervisor composition turns these into ordinary shared CONNECT
 listener options. Shared isolation traits and Sandbox Protocol descriptors
 contain no MXC proxy fields, and other compute drivers need no placeholders.
 
-MXC adopts main's authenticated image-policy discovery and ordered provider
-environment publication. Command-based MXC has no rootfs image policy to
-discover. Publication generations prevent stale refreshes from replacing newer
-credentials, independently of opaque provider revisions. Provider file delivery
+The supervisor skips image-policy discovery for MXC because it launches a
+command without a rootfs image. Provider environment publication uses generation
+ordering to prevent stale refreshes from replacing newer credentials,
+independently of opaque provider revisions. Provider file delivery
 is unsupported and rejected before process launch or environment replacement.
 Structured shell exec intent and runtime helpers are also rejected explicitly;
 they must not be silently treated as raw executable launches.

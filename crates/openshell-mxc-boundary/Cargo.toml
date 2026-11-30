@@ -23,6 +23,7 @@ openshell-core = { path = "../openshell-core", default-features = false }
 openshell-isolation-interface = { path = "../openshell-isolation-interface" }
 openshell-sandbox-backend = { path = "../openshell-sandbox-backend" }
 openshell-ocsf = { path = "../openshell-ocsf" }
+rand = { workspace = true }
 tracing-subscriber = { workspace = true }
 tokio = { workspace = true }
 tokio-stream = { workspace = true }
@@ -31,7 +32,7 @@ rustls = { workspace = true }
 tokio-rustls = { workspace = true }
 serde_json = { workspace = true }
 serde = { workspace = true }
-sha2 = { workspace = true }
+subtle = "2"
 tracing = { workspace = true }
 url = { workspace = true }
 windows = { workspace = true, features = ["Win32_Security_Authorization", "Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock", "Win32_System_Diagnostics_ToolHelp", "Win32_System_JobObjects"] }

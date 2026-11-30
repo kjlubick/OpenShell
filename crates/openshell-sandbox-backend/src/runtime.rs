@@ -48,6 +48,11 @@ const ATTACH_REQUEST_TIMEOUT: Duration = Duration::from_mins(5);
 /// callers retry whole calls above this; past boot, exhausting this window
 /// means the remote boundary (or its launcher) is gone rather than still starting.
 const CONNECT_RETRY_TIMEOUT: Duration = Duration::from_secs(30);
+/// Pause between failed attempts to establish the boundary control channel.
+const CONNECT_RETRY_DELAY: Duration = Duration::from_millis(25);
+/// Stop a stalled reverse TLS handshake early enough to try another
+/// connection within the overall retry timeout.
+const REVERSE_TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Bounds the liveness check that decides whether a stream failure lost the
 /// whole connection.
 const CONNECTION_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -92,16 +97,7 @@ impl OpenShellRuntimeBackend {
         descriptor: SandboxRuntimeDescriptor,
         bearer: openshell_core::jwt::SessionBearerTokenSlot,
     ) -> Result<(Option<String>, bool), BackendError> {
-        Self::discover_policy_with_connector(descriptor, bearer, None).await
-    }
-
-    pub async fn discover_policy_with_connector(
-        descriptor: SandboxRuntimeDescriptor,
-        bearer: openshell_core::jwt::SessionBearerTokenSlot,
-        connector: Option<Arc<dyn BoundaryTransportConnector>>,
-    ) -> Result<(Option<String>, bool), BackendError> {
-        let mut client = BoundaryClient::new(descriptor, bearer);
-        client.connector = connector;
+        let client = BoundaryClient::new(descriptor, bearer);
         match client.call_idempotent(Request::DiscoverPolicy).await? {
             Response::ImagePolicy { yaml, invalid } => Ok((yaml, invalid)),
             _ => Err(BackendError::Descriptor(
@@ -1933,12 +1929,17 @@ impl BoundaryClient {
                     connect_boundary_with_retry(&runtime_descriptor, connector.clone())
                         .await
                         .map(|inner| TokioIo::new(AbortableTransport { inner, abort }))
-                        .map_err(|error| std::io::Error::other(error.to_string()))
+                        .map_err(std::io::Error::other)
                 }
             }))
             .await
             .map_err(|error| {
-                BackendError::Unavailable(format!("start boundary gRPC channel: {error}"))
+                // Tonic displays a generic transport error. Report the connector's cause.
+                let mut cause: &dyn std::error::Error = &error;
+                while let Some(source) = cause.source() {
+                    cause = source;
+                }
+                BackendError::Unavailable(format!("start boundary gRPC channel: {cause}"))
             })?;
         Ok((channel, transport))
     }
@@ -1953,14 +1954,25 @@ async fn connect_boundary_with_retry(
     runtime_descriptor: &SandboxRuntimeDescriptor,
     connector: Option<Arc<dyn BoundaryTransportConnector>>,
 ) -> Result<BoundaryDuplexStream, BackendError> {
-    let deadline = tokio::time::Instant::now() + CONNECT_RETRY_TIMEOUT;
-    loop {
-        match connect_boundary_using_connector(runtime_descriptor, connector.as_deref()).await {
-            Ok(stream) => return Ok(stream),
-            Err(error) if tokio::time::Instant::now() >= deadline => return Err(error),
-            Err(_) => tokio::time::sleep(Duration::from_millis(25)).await,
+    let mut last_error = None;
+    let retry = async {
+        loop {
+            match connect_boundary_using_connector(runtime_descriptor, connector.as_deref()).await {
+                Ok(stream) => return stream,
+                Err(error) => last_error = Some(error),
+            }
+            tokio::time::sleep(CONNECT_RETRY_DELAY).await;
         }
-    }
+    };
+    tokio::time::timeout(CONNECT_RETRY_TIMEOUT, retry)
+        .await
+        .map_err(|_| {
+            let timeout = "boundary connection timed out";
+            BackendError::Unavailable(match last_error {
+                Some(error) => format!("{timeout} (last completed attempt failed with {error})"),
+                None => timeout.to_owned(),
+            })
+        })
 }
 
 #[cfg(test)]
@@ -1972,9 +1984,9 @@ async fn connect_boundary_once(
 
 async fn connect_boundary_using_connector(
     runtime_descriptor: &SandboxRuntimeDescriptor,
-    connector: Option<&dyn BoundaryTransportConnector>,
+    custom_connector: Option<&dyn BoundaryTransportConnector>,
 ) -> Result<BoundaryDuplexStream, BackendError> {
-    let stream: BoundaryDuplexStream = if let Some(connector) = connector {
+    let stream: BoundaryDuplexStream = if let Some(connector) = custom_connector {
         connector.connect(runtime_descriptor).await?
     } else {
         match &runtime_descriptor.transport {
@@ -2020,12 +2032,15 @@ async fn connect_boundary_using_connector(
             ))
         })?;
     let connector = tokio_rustls::TlsConnector::from(Arc::new(tls_client_config(tls)?));
-    let stream = connector
-        .connect(server_name, stream)
-        .await
-        .map_err(|error| {
-            BackendError::Unavailable(format!("authenticate sandbox channel: {error}"))
-        })?;
+    let handshake = connector.connect(server_name, stream);
+    let stream = if custom_connector.is_some() {
+        tokio::time::timeout(REVERSE_TLS_HANDSHAKE_TIMEOUT, handshake)
+            .await
+            .map_err(|_| BackendError::Unavailable("boundary TLS handshake timed out".into()))?
+    } else {
+        handshake.await
+    }
+    .map_err(|error| BackendError::Unavailable(format!("authenticate sandbox channel: {error}")))?;
     Ok(Box::new(stream))
 }
 
@@ -3202,6 +3217,86 @@ mod tests {
                 .map_err(|error| BackendError::Unavailable(error.to_string()))?;
             Ok(Box::new(stream))
         }
+    }
+
+    #[derive(Debug)]
+    struct InMemoryTestConnector(
+        tokio::sync::Mutex<
+            tokio::sync::mpsc::Receiver<Result<tokio::io::DuplexStream, BackendError>>,
+        >,
+    );
+
+    #[async_trait]
+    impl BoundaryTransportConnector for InMemoryTestConnector {
+        async fn connect(
+            &self,
+            _: &SandboxRuntimeDescriptor,
+        ) -> Result<BoundaryDuplexStream, BackendError> {
+            match self.0.lock().await.recv().await {
+                Some(Ok(stream)) => Ok(Box::new(stream)),
+                Some(Err(error)) => Err(error),
+                None => Err(BackendError::Unavailable(
+                    "in-memory test connector closed".into(),
+                )),
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn boundary_connect_times_out_a_pending_tls_handshake() {
+        let descriptor = tls_runtime_descriptor(
+            "127.0.0.1:5500".parse().unwrap(),
+            test_certificate().client_tls,
+        );
+        let (client, _peer) = tokio::io::duplex(8192);
+        let (sender, receiver) = tokio::sync::mpsc::channel(1);
+        sender.try_send(Ok(client)).unwrap();
+        let connector = InMemoryTestConnector(tokio::sync::Mutex::new(receiver));
+
+        let started = tokio::time::Instant::now();
+        let result = tokio::time::timeout(
+            Duration::from_secs(6),
+            connect_boundary_using_connector(&descriptor, Some(&connector)),
+        )
+        .await
+        .expect("TLS handshake must have its own deadline");
+        assert!(matches!(result, Err(BackendError::Unavailable(_))));
+        assert!(started.elapsed() >= Duration::from_secs(5));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn boundary_connect_times_out_a_pending_transport_attempt() {
+        const FIRST_FAILURE: &str = "initial listener bind failed";
+        let descriptor = tls_runtime_descriptor(
+            "127.0.0.1:5500".parse().unwrap(),
+            test_certificate().client_tls,
+        );
+        let (sender, receiver) = tokio::sync::mpsc::channel(1);
+        // After the first failure, keep the sender open so the retry waits for a stream.
+        sender
+            .try_send(Err(BackendError::Unavailable(FIRST_FAILURE.into())))
+            .unwrap();
+        let mut client = BoundaryClient::new(descriptor, test_bearer(&"a".repeat(32)));
+        client.connector = Some(Arc::new(InMemoryTestConnector(tokio::sync::Mutex::new(
+            receiver,
+        ))));
+
+        let started = tokio::time::Instant::now();
+        let result = tokio::time::timeout(
+            CONNECT_RETRY_TIMEOUT + Duration::from_secs(1),
+            client.build_grpc_channel(),
+        )
+        .await
+        .expect("retry deadline must bound the pending transport attempt");
+        let Err(BackendError::Unavailable(message)) = result else {
+            panic!("expected a boundary connection timeout");
+        };
+        assert!(
+            message.contains("boundary connection timed out (last completed attempt"),
+            "{message}"
+        );
+        assert!(message.contains(FIRST_FAILURE), "{message}");
+        assert!(started.elapsed() >= CONNECT_RETRY_TIMEOUT);
     }
 
     #[tokio::test]

@@ -117,7 +117,8 @@ run = "echo 'windows:* tasks require a Windows MSVC host' && exit 1"
 run_windows = "powershell -NoProfile -ExecutionPolicy Bypass -File tasks/scripts/windows-msvc.ps1 test-mxc-loopback native"
 
 ["windows:test:mxc-network"]
-description = "Qualify real HTTPS and child socket-owner policy against native MXC (requires Internet)"
+description = "Qualify real HTTPS, child socket-owner policy, and proxy-only port scope on native MXC (requires Internet)"
+depends = ["windows:build:mxc-fixtures"]
 run = "echo 'windows:* tasks require a Windows MSVC host' && exit 1"
 run_windows = "powershell -NoProfile -ExecutionPolicy Bypass -File tasks/scripts/windows-msvc.ps1 test-mxc-network native"
 

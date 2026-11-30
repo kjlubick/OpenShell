@@ -5,10 +5,15 @@
 
 use super::{BackendServices, BackendSetup, BuiltBackend, LaunchIdentity, PreparedBackend};
 use openshell_core::jwt::SessionBearerTokenSlot;
-use openshell_isolation_interface::contract::BackendError;
+use openshell_isolation_interface::contract::{
+    BackendError, BinaryIdentity, ExecutableIdentity, ResolveError,
+};
 use openshell_mxc_boundary::backend::{MxcReverseTcpConnector, MxcRuntimeBackend};
 use openshell_mxc_boundary::launch::MxcLaunchDescriptor;
+use openshell_supervisor_network::identity::BinaryIdentityCache;
+use openshell_supervisor_network::identity_source::ProxyIdentityResolver;
 use openshell_supervisor_network::run::ProxyListenerConfig;
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 pub(super) struct MxcBackendSetup;
@@ -18,6 +23,7 @@ impl BackendSetup for MxcBackendSetup {
         openshell_mxc_boundary::BACKEND_NAME
     }
 
+    /// Decodes the JSON from `runtime-descriptor.json` written by the MXC driver.
     fn decode(
         &self,
         payload: &[u8],
@@ -30,85 +36,83 @@ impl BackendSetup for MxcBackendSetup {
             workload_identity: descriptor.runtime.workload_identity.clone(),
             vm_policy_identity: None,
         };
-        Ok((
-            identity,
-            Box::new(MxcLaunch {
-                descriptor,
-                connector: Arc::new(MxcReverseTcpConnector::default()),
-            }),
-        ))
+        Ok((identity, Box::new(MxcLaunch { descriptor })))
     }
 }
 
 struct MxcLaunch {
     descriptor: MxcLaunchDescriptor,
-    // Retain the same listener across discovery, attachment, and reconnects.
-    connector: Arc<MxcReverseTcpConnector>,
 }
 
 #[tonic::async_trait]
 impl PreparedBackend for MxcLaunch {
     async fn discover_policy(
         &self,
-        bearer: SessionBearerTokenSlot,
+        _bearer: SessionBearerTokenSlot,
     ) -> Result<(Option<String>, bool), BackendError> {
-        openshell_sandbox_backend::OpenShellRuntimeBackend::discover_policy_with_connector(
-            self.descriptor.runtime.clone(),
-            bearer,
-            Some(self.connector.clone()),
-        )
-        .await
+        // MXC launches a command without a rootfs image to supply a policy.
+        // Attachment establishes the authenticated control connection.
+        Ok((None, false))
     }
 
+    /// Build the runtime backend and proxy config around one shared listener.
+    /// The proxy receives the original sockets so it can identify the executable
+    /// that owns each connection.
     fn build(self: Box<Self>, services: BackendServices) -> Result<BuiltBackend, BackendError> {
         let payload = self.descriptor.runtime.backend_descriptor()?.payload;
-        let proxy = self.descriptor.proxy;
-        let identity_cache =
-            Arc::new(openshell_supervisor_network::identity::BinaryIdentityCache::new());
-        let identity_resolver = Arc::new(move |workload, listener| {
-            use openshell_isolation_interface::contract::{
-                BinaryIdentity, ExecutableIdentity, ResolveError,
-            };
-            let (path, pid) =
-                openshell_mxc_boundary::socket_owner::resolve_connection_owner(workload, listener)
-                    .map_err(ResolveError::Failed)?;
-            let hash = identity_cache
-                .verify_or_cache(&path)
-                .map_err(|error| ResolveError::Failed(error.to_string()))?;
-            let digest = hash.parse().map_err(|error| {
-                ResolveError::Failed(format!("invalid executable digest: {error}"))
-            })?;
-            // The connection must still have the same owner after integrity hashing.
-            if openshell_mxc_boundary::socket_owner::resolve_connection_owner(workload, listener)
-                .map_err(ResolveError::Failed)?
-                != (path.clone(), pid)
-            {
-                return Err(ResolveError::Failed(
-                    "proxy socket owner changed during identity resolution".into(),
-                ));
-            }
-            Ok(BinaryIdentity {
-                executable: ExecutableIdentity {
-                    path,
-                    digest: Some(digest),
-                },
-                ancestors: Vec::new(),
-                cmdline_paths: Vec::new(),
-            })
-        });
+        let (connector, streams) = MxcReverseTcpConnector::new(self.descriptor.control_routing_tag);
+        let identity_resolver: Arc<dyn ProxyIdentityResolver> =
+            Arc::new(MxcProxyIdentityResolver {
+                cache: BinaryIdentityCache::new(),
+            });
         Ok(BuiltBackend {
             payload,
             proxy_listener: Some(ProxyListenerConfig {
-                bind_addr: proxy.bind_addr,
-                authorization: proxy.authorization.into(),
+                bind_addr: self.descriptor.proxy.bind_addr,
+                host_services: self.descriptor.proxy.host_services,
+                authorization: self.descriptor.proxy.authorization,
                 identity_resolver,
+                streams,
             }),
             backend: Arc::new(MxcRuntimeBackend::new(
                 services.ca_file_paths,
                 services.provider_credentials,
                 services.sandbox_bearer,
-                self.connector,
+                Arc::new(connector),
             )),
+        })
+    }
+}
+
+struct MxcProxyIdentityResolver {
+    cache: BinaryIdentityCache,
+}
+
+// Use both TCP endpoints to find the Windows process and hash its executable.
+impl ProxyIdentityResolver for MxcProxyIdentityResolver {
+    fn resolve(
+        &self,
+        workload: SocketAddr,
+        proxy: SocketAddr,
+    ) -> Result<BinaryIdentity, ResolveError> {
+        let path = openshell_mxc_boundary::socket_owner::resolve_connection_owner(workload, proxy)
+            .map_err(ResolveError::Failed)?;
+        let hash = self
+            .cache
+            .verify_or_cache(&path)
+            .map_err(|error| ResolveError::Failed(error.to_string()))?;
+        let digest = hash
+            .parse()
+            .map_err(|error| ResolveError::Failed(format!("invalid executable digest: {error}")))?;
+        Ok(BinaryIdentity {
+            executable: ExecutableIdentity {
+                path,
+                digest: Some(digest),
+            },
+            // MXC makes each socket owner need its own matching rule
+            // even if its parent is allowed, so we leave these empty.
+            ancestors: Vec::new(),
+            cmdline_paths: Vec::new(),
         })
     }
 }

@@ -77,8 +77,8 @@ pub trait BackendSetup: Sync {
 /// startup admits policy and credentials between discovery and attachment.
 #[tonic::async_trait]
 pub trait PreparedBackend: Send + Sync {
-    /// Read image policy through the backend's authenticated client. An invalid
-    /// or unreadable policy must return the invalid flag or an error, never missing.
+    /// Read policy through the authenticated boundary for workloads with an image.
+    /// An invalid or unreadable policy must return the invalid flag or an error.
     async fn discover_policy(
         &self,
         bearer: SessionBearerTokenSlot,

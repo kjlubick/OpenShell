@@ -80,13 +80,14 @@ pub fn run_boundary(config_path: &Path) -> Result<(), String> {
             }
         };
         let tls = Arc::new(load_tls_server_config(&tls)?);
+        let control_preface = config.control_routing_tag.preface();
         let boundary = Arc::new(BoundaryRuntime::new(config, runtime_directory)?);
         tracing::info!(%address, "MXC Sandbox Protocol reverse control ready");
         loop {
             // Match the windows branch relay: MXC dials the host, avoiding
             // host-to-AppContainer inbound authorization requirements. TLS
             // roles do not change: this boundary still proves its pinned identity.
-            let stream =
+            let mut stream =
                 match openshell_core::net::connect_tcp_nodelay_best_effort(&[address]).await {
                     Ok(stream) => stream,
                     Err(error) => {
@@ -99,6 +100,9 @@ pub fn run_boundary(config_path: &Path) -> Result<(), String> {
             let boundary = boundary.clone();
             {
                 let result = async {
+                    tokio::io::AsyncWriteExt::write_all(&mut stream, &control_preface)
+                        .await
+                        .map_err(|error| format!("write MXC control preface: {error}"))?;
                     let stream =
                         tokio::time::timeout(Duration::from_secs(5), acceptor.accept(stream))
                             .await
@@ -139,21 +143,30 @@ fn validate_config(launch: &crate::launch::MxcBoundaryConfig) -> Result<(), Stri
         .outer_fence
         .validate(&config.generation)
         .map_err(|error| error.to_string())?;
-    match &config.listener {
+    let control_address = match &config.listener {
         BoundaryListener::TlsTcp { address, tls }
             if address.port() != 0
                 && address.ip().is_loopback()
                 && tls.certificate_chain_path.is_absolute()
-                && tls.private_key_path.is_absolute() => {}
+                && tls.private_key_path.is_absolute() =>
+        {
+            *address
+        }
         BoundaryListener::TlsTcp { .. } => {
             return Err("MXC boundary TLS listener configuration is invalid".to_string());
         }
         BoundaryListener::Unix { .. } | BoundaryListener::Vsock { .. } => {
             return Err("MXC boundary supports only TLS TCP transport".to_string());
         }
-    }
-    let url = launch
-        .proxy_url
+    };
+    validate_proxy_url(&launch.proxy_url, control_address)
+}
+
+fn validate_proxy_url(
+    proxy_url: &str,
+    control_address: std::net::SocketAddr,
+) -> Result<(), String> {
+    let url = proxy_url
         .parse::<url::Url>()
         .map_err(|error| format!("validate MXC direct proxy URL: {error}"))?;
     if url.scheme() != "http"
@@ -163,6 +176,11 @@ fn validate_config(launch: &crate::launch::MxcBoundaryConfig) -> Result<(), Stri
         || url.password().is_none()
     {
         return Err("MXC direct proxy must be an authenticated 127.0.0.1 HTTP URL".to_string());
+    }
+    if control_address.ip() != std::net::Ipv4Addr::LOCALHOST
+        || url.port() != Some(control_address.port())
+    {
+        return Err("MXC control and proxy must use the same loopback listener".to_string());
     }
     Ok(())
 }
@@ -656,8 +674,9 @@ impl BoundaryRuntime {
             process_container: !appcontainer_sid.is_empty(),
             appcontainer_profile: appcontainer_sid,
             default_deny_filesystem: true,
-            // TODO(mxc-network-fence): Windows parity assertions, not measured
-            // exclusive mediation. MXC still allows all host 127.0.0.1 ports.
+            // TODO(mxc-network-fence): Collect live enforcement evidence.
+            // These parity assertions describe the launch settings. MXC is
+            // configured to allow egress only to the shared supervisor endpoint.
             default_deny_egress: true,
             loopback_proxy_only: !self.proxy_url.is_empty(),
             authenticated_control: true,
@@ -1863,6 +1882,14 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bootstrap_proxy_url_must_match_control_address() {
+        let proxy_url = "http://fixture:password@127.0.0.1:18080";
+        assert!(validate_proxy_url(proxy_url, "127.0.0.1:18080".parse().unwrap()).is_ok());
+        assert!(validate_proxy_url(proxy_url, "127.0.0.1:18081".parse().unwrap()).is_err());
+        assert!(validate_proxy_url(proxy_url, "127.0.0.2:18080".parse().unwrap()).is_err());
+    }
 
     fn argv_exec(program: &str, args: &[&str]) -> ExecSpecWire {
         ExecSpecWire {

@@ -412,12 +412,14 @@ fn a_split_network_verbatim_and_version_preserved() {
 fn a_split_proxy_uses_loopback_only_1_0_fields() {
     let policy = SandboxPolicy::default();
     let result = split_policy(&policy, &pc_split_opts()).expect("split must return Some");
-    assert!(result.mxc_config.get("runtimeConfig").is_none());
     assert_eq!(result.mxc_config["version"], "1.0.0");
-    assert_eq!(result.mxc_config["network"]["egress"]["default"], "deny");
     assert_eq!(
-        result.mxc_config["network"]["egress"]["allow"][0]["to"][0]["cidr"],
-        "127.0.0.1/32"
+        result.mxc_config["network"]["egress"],
+        serde_json::json!({ "default": "deny" })
+    );
+    assert_eq!(
+        result.mxc_config["runtimeConfig"]["networkProxy"],
+        "http://127.0.0.1:18080"
     );
 }
 
@@ -1096,12 +1098,15 @@ fn c_split_empty_allowed_hosts_with_network_rules() {
         result.mxc_config["network"]["egress"]["default"], "deny",
         "split path must deny direct egress even with network rules"
     );
-    // The only MXC-level egress allowance is host loopback.
-    assert_eq!(
-        result.mxc_config["network"]["egress"]["allow"][0]["to"][0]["cidr"],
-        "127.0.0.1/32"
+    assert!(
+        result.mxc_config["network"]["egress"]
+            .get("allow")
+            .is_none()
     );
-    assert!(result.mxc_config.get("runtimeConfig").is_none());
+    assert_eq!(
+        result.mxc_config["runtimeConfig"]["networkProxy"],
+        "http://127.0.0.1:18080"
+    );
 }
 
 #[test]

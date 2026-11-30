@@ -36,7 +36,7 @@
 #   network-policy   - supervisor-owned network policy permits admission.
 #   forwarding       - two TCP request/reply exchanges through OpenShell ingress.
 #   service-forwarding - named HTTP service routing and endpoint deletion.
-#   host-service     - workload reaches an HTTP service on host 127.0.0.1.
+#   host-service     - registered HTTP proxy grant and direct host-port denial.
 #   gateway-kill     - hard-killing the gateway ends every sandbox process and
 #                      frees its port. processcontainer only.
 #   gateway-restart  - a graceful gateway stop (Ctrl-C) ends every sandbox process;
@@ -329,11 +329,18 @@ $gwErrLog = $null
 
 # Render host-runtime settings from the pristine base. Sandbox workload
 # settings are create-time driver config, not gateway-wide TOML.
-function Render-Toml {
+function Render-Toml([string]$hostServiceAlias, [int]$hostServicePort) {
     $t = $tomlBase
     $t = [regex]::Replace($t, '(?m)^\s*#?\s*backend\s*=.*$', "backend = `"$Backend`"")
     $wxcLine = "wxc_exec_path = `"$(Esc $WxcExecPath)`""
     $t = [regex]::Replace($t, '(?m)^\s*#?\s*wxc_exec_path\s*=.*$', $wxcLine)
+    if ($hostServiceAlias) {
+        $t += @"
+
+[openshell.drivers.mxc.pc_host_services]
+'$hostServiceAlias' = $hostServicePort
+"@
+    }
     $t += @"
 
 [openshell.gateway.auth]
@@ -430,37 +437,41 @@ function Wait-File([string]$path, [int]$seconds) {
     return (Test-Path $path)
 }
 
-function Write-HostServiceBatch([string]$batch, [string]$curlExe, [string]$hostUrl, [string]$work, [string]$nonce) {
-    $lines = @('@echo off')
-    foreach ($name in @('one', 'two')) {
-        $lines += '"{0}" --disable --proxy "" --noproxy "*" --fail --silent --show-error --max-time 15 --output "{1}" "{2}/{3}"' -f $curlExe, (Join-Path $work "host-service.$name.body"), $hostUrl, $name
-        # A space before > prevents echo 0>file from redirecting stdin instead
-        # of recording curl's success code. Scoring trims the trailing space.
-        $lines += 'echo %errorlevel% > "{0}"' -f (Join-Path $work "host-service.$name.exit")
+function Test-HostServiceResult([hashtable]$allowed, [hashtable]$denied, [string]$nonce, [string]$requestLog) {
+    $allowedBody, $allowedStatus = $allowed.Stdout.TrimEnd() -split '\r?\n', 2
+    if ($allowed.ExitCode -ne 0 -or $allowedStatus -cne 'OPEN_SHELL_HTTP 200' -or $allowedBody -cne "${nonce}:/health") {
+        throw "Expected the host fixture's exact response through the proxy: $($allowed.Output -join ' ')"
     }
-    $lines += 'echo {0}> "{1}"' -f $nonce, (Join-Path $work 'host-service.done')
-    $lines += 'exit /b 0'
-    Set-Content -LiteralPath $batch -Value ($lines -join "`r`n") -Encoding ASCII
-}
-
-function Test-HostServiceResult([string]$work, [string]$nonce, [string]$requestLog) {
-    if (-not (Wait-File (Join-Path $work 'host-service.done') 60)) { throw 'host-service workload did not complete' }
-    if ((Get-Content -LiteralPath (Join-Path $work 'host-service.done') -Raw).Trim() -ne $nonce) {
-        throw 'host-service completion marker does not match this workload'
-    }
-    foreach ($name in @('one', 'two')) {
-        $body = Get-Content -LiteralPath (Join-Path $work "host-service.$name.body") -Raw
-        $exitCode = (Get-Content -LiteralPath (Join-Path $work "host-service.$name.exit") -Raw).Trim()
-        if ($exitCode -ne '0' -or $body -ne "${nonce}:/$name") {
-            throw "host-service request $name did not return the exact host response"
-        }
+    $deniedBody, $deniedStatus = $denied.Stdout.TrimEnd() -split '\r?\nOPEN_SHELL_HTTP ', 2
+    if ($denied.ExitCode -ne 22 -or $deniedStatus -cne '403' -or
+        ($deniedBody | ConvertFrom-Json).error -cne 'policy_denied') {
+        throw "Expected an HTTP 403 policy denial for an unlisted path: $($denied.Output -join ' ')"
     }
     $requests = @(Get-Content -LiteralPath $requestLog)
-    if ($requests.Count -ne 3 -or $requests[0] -ne '/health' -or
-        $requests[1] -ne '/one' -or $requests[2] -ne '/two') {
-        throw "host-service received unexpected requests: $($requests -join ', ')"
+    if ($requests.Count -ne 2 -or $requests[0] -ne '/health' -or $requests[1] -ne '/health') {
+        throw "Host fixture did not receive exactly its initial health check and the authorized proxy request: $($requests -join ', ')"
     }
-    return 'two exact responses from the host service on 127.0.0.1'
+}
+
+function Assert-DirectHostPortDenied([string]$sandboxName, [string]$curlExe, [int]$port) {
+    $probe = Invoke-NativeCaptured $cli @('sandbox', 'exec', $sandboxName, '--no-tty', '--',
+        $curlExe, '--disable', '--noproxy', '*', '--silent', '--show-error',
+        '--connect-timeout', '5', '--max-time', '8', "http://127.0.0.1:$port/") 20
+    if ($probe.ExitCode -notin @(7, 28)) {
+        throw "Expected curl connection failure at host loopback port $port (exit $($probe.ExitCode)): $($probe.Stderr.Trim())"
+    }
+}
+
+function Assert-UnlistedHostPortDenied([string]$sandboxName, [string]$curlExe) {
+    $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+    $listener.Start()
+    try {
+        Assert-DirectHostPortDenied $sandboxName $curlExe $listener.LocalEndpoint.Port
+        if ($listener.Pending()) { throw 'The sandbox connected directly to an unlisted host loopback port.' }
+        Ok 'unlisted host loopback port denied'
+    } finally {
+        $listener.Stop()
+    }
 }
 
 function Wait-RuntimePhase([string]$sandboxName, [string]$phase) {
@@ -904,8 +915,14 @@ function Probe-Backend([string] $backendName, [string] $wxc) {
         $probeResult = Invoke-NativeCaptured $wxc @("--probe")
         if ($probeResult.ExitCode -ne 0) { throw "MXC capability probe failed: $($probeResult.Output -join ' ')" }
         $capabilities = ($probeResult.Output -join "`n") | ConvertFrom-Json
-        if (-not $capabilities.probes.baseContainerSupportsIngressHostLoopbackAllow) {
-            return @{ Live = $false; Reason = "native ProcessContainer host-loopback support unavailable (processmodel PSEC contract required)" }
+        $proxySupport = $capabilities.probes.PSObject.Properties['baseContainerSupportsIdentitylessLoopbackProxy']
+        $supportsLoopbackProxy = if ($null -ne $proxySupport) {
+            $proxySupport.Value
+        } else {
+            $capabilities.probes.baseContainerSupportsIngressHostLoopbackAllow
+        }
+        if (-not $supportsLoopbackProxy) {
+            return @{ Live = $false; Reason = "native ProcessContainer loopback proxy support unavailable (processmodel PSEC contract required)" }
         }
         # Use a REAL directory + absolute cmd.exe: the canonical wxc-exec passes
         # cwd straight to CreateProcessW and does NOT expand %TEMP% (that yields
@@ -919,6 +936,8 @@ function Probe-Backend([string] $backendName, [string] $wxc) {
             process     = @{ commandLine = "C:\Windows\System32\cmd.exe /c exit 0"; cwd = $probeDir; timeout = 30000 }  # ms (MXC process.timeout is milliseconds)
             filesystem  = @{ readwritePaths = @($probeDir) }
             processContainer = @{ leastPrivilege = $false }
+            network = @{ egress = @{ default = 'deny' }; ingress = @{ default = 'allow'; hostLoopback = 'allow' } }
+            runtimeConfig = @{ networkProxy = 'http://127.0.0.1:1' }
         }
         $b64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(($config | ConvertTo-Json -Depth 20 -Compress)))
         $outObj = & $wxc --config-base64 $b64 2>&1
@@ -1121,7 +1140,8 @@ try {
         @{
             Name = 'host-service'; PolicyFile = Join-Path $policyDir 'host-service.yaml'
             SandboxId = 'host'; Backends = 'process_container'; Kind = 'host-service'
-            Description = 'workload connects directly to an HTTP service on host 127.0.0.1'
+            HostServiceAlias = 'build-cache.mxc-host.invalid'
+            Description = 'an approved HTTP request reaches a host service only via the supervisor proxy'
         },
         @{
             Name = 'gateway-kill'; PolicyFile = Join-Path $policyDir 'fs-rw.yaml'
@@ -1157,11 +1177,8 @@ try {
         $allScenarios += @{
             Name = $Scenario; PolicyFile = Join-Path $policyDir 'https-ca.yaml'
             SandboxId = 'own'; Backends = 'process_container'; Kind = 'socket-owner'
-            PosTarget = Join-Path $DemoDir 'example.html'
-            ControlTarget = Join-Path $DemoDir 'owner-launched.txt'
-            ErrorTarget = Join-Path $DemoDir 'curl-stderr.txt'
             ExpectAllowed = ($Scenario -in @('socket-owner-allow', 'socket-owner-normalized'))
-            Description = 'network policy follows child curl rather than parent cmd'
+            Description = 'network policy follows the child that owns the proxy socket'
         }
     }
     if ($Scenario) {
@@ -1235,6 +1252,9 @@ try {
                 if ($health.ExitCode -ne 0 -or ($health.Output -join '').Trim() -ne "${hostNonce}:/health") {
                     throw 'host-service health check failed before sandbox launch'
                 }
+                if ($sc.HostServiceAlias) {
+                    $policyText = $policyText.Replace('__HOST_SERVICE_ALIAS__', $sc.HostServiceAlias)
+                }
                 $policyText = $policyText.Replace('__HOST_SERVICE_PORT__', "$hostPort")
             }
             # The normalization regression changes only the policy spelling;
@@ -1249,7 +1269,7 @@ try {
             }
             $policyText = $policyText.Replace('__CURL_EXE__', $policyCurlExe.Replace("'", "''"))
             if ($sc.Name -eq 'socket-owner-deny') {
-                $policyText = $policyText.Replace($curlExe, $cmdExe)
+                $policyText = $policyText.Replace($curlExe, (Join-Path $DemoDir 'mxc-forwarding-agent.exe').Replace("'", "''"))
             }
             Set-Content -Path $policyUsed -Value $policyText -Encoding UTF8
 
@@ -1276,17 +1296,6 @@ try {
                 # can be identified without matching unrelated cmd.exe instances.
                 $killNonce = [guid]::NewGuid().ToString('N')
                 $command = @($cmdExe, '/d', '/c', "for /l %i in (1,1,2000000000) do @rem $killNonce")
-            } elseif ($sc.Kind -eq 'host-service') {
-                Remove-Item -Path (Join-Path $DemoDir 'host-service.*') -Force -ErrorAction SilentlyContinue
-                $batch = Join-Path $DemoDir 'host-service.cmd'
-                Write-HostServiceBatch $batch $curlExe $hostUrl $DemoDir $hostNonce
-                $command = @($cmdExe, '/d', '/c', $batch)
-            } elseif ($sc.Kind -eq 'socket-owner') {
-                Remove-Item -LiteralPath $sc.PosTarget, $sc.ControlTarget, $sc.ErrorTarget -Force -ErrorAction SilentlyContinue
-                $child = 'echo launched > "{0}" && "{1}" --disable --fail --silent --show-error --max-time 30 --ssl-revoke-best-effort --cacert "%CURL_CA_BUNDLE%" --stderr "{2}" --output "{3}" https://example.com/' -f $sc.ControlTarget, $curlExe, $sc.ErrorTarget, $sc.PosTarget
-                $batch = Join-Path $DemoDir 'socket-owner.cmd'
-                Set-Content -LiteralPath $batch -Value ("@echo off`r`n" + $child + "`r`nexit /b %errorlevel%`r`n") -Encoding ASCII
-                $command = @($cmdExe, '/d', '/c', $batch)
             } elseif ($sc.Kind -eq 'https') {
                 if (-not (Test-Path -LiteralPath $curlExe)) { throw "Missing Windows curl: $curlExe" }
                 Remove-Item -LiteralPath $sc.PosTarget, $sc.CertificateTarget, $sc.ErrorTarget -Force -ErrorAction SilentlyContinue
@@ -1303,7 +1312,7 @@ try {
                     '--stderr', $sc.ErrorTarget,
                     '--output', $sc.PosTarget, '--write-out', "%output{$($sc.CertificateTarget)}%{certs}\nOpenShell curl exit: %{exitcode}\n",
                     'https://example.com/')
-            } elseif ($sc.Kind -in @("forwarding", "service-forwarding", "exec-restart")) {
+            } elseif ($sc.Kind -in @('forwarding', 'service-forwarding', 'exec-restart', 'socket-owner', 'host-service')) {
                 if ($sc.ReadyFile) {
                     Remove-Item -LiteralPath $sc.ReadyFile -Force -ErrorAction SilentlyContinue
                 }
@@ -1319,7 +1328,7 @@ try {
                 Copy-Item -LiteralPath $fixture -Destination $workload -Force
                 $command = @($workload, $sc.ReadyFile, $forwardNonce)
                 if ($sc.Kind -eq "service-forwarding") { $command += 'http' }
-                if ($sc.Kind -eq "exec-restart") {
+                if ($sc.Kind -in @('exec-restart', 'socket-owner', 'host-service')) {
                     $launchLog = Join-Path $DemoDir "launches-$runId.txt"
                     $exitFile = Join-Path $DemoDir "exit-$runId.txt"
                     $command = @($workload, '--exit-on-file', $launchLog, $exitFile)
@@ -1335,7 +1344,11 @@ try {
                 }
             } | ConvertTo-Json -Compress -Depth 4
 
-            Render-Toml
+            if ($sc.HostServiceAlias) {
+                Render-Toml -HostServiceAlias $sc.HostServiceAlias -HostServicePort $hostPort
+            } else {
+                Render-Toml
+            }
             # Preserve the exact rendered config + policy fixture used for this scenario.
             Copy-Item $toml (Join-Path $resultDir "mxc-gateway.$($sc.Name).toml") -Force -ErrorAction SilentlyContinue
             # policyUsed already lives in the result bundle and is the exact
@@ -1361,7 +1374,7 @@ try {
                     "--policy", [string]$policyUsed,
                     "--driver-config-json", $driverConfig
                 )
-                $createArguments += if ($sc.Kind -in @('host-service', 'gateway-kill', 'gateway-restart', 'exec-restart')) { '--detach' } else { '--no-tty' }
+                $createArguments += if ($sc.Kind -in @('host-service', 'gateway-kill', 'gateway-restart', 'exec-restart', 'socket-owner')) { '--detach' } else { '--no-tty' }
                 $createResult = Invoke-NativeCaptured $cli $createArguments
                 $createOut = $createResult.Output
                 $createExitCode = $createResult.ExitCode
@@ -1377,13 +1390,24 @@ try {
             if ($sc.Kind -eq 'host-service') {
                 try {
                     if ($createExitCode -ne 0) { throw "host-service sandbox creation failed: $createOutStr" }
+                    $null = Wait-RuntimePhase $sandboxName 'Ready'
+                    $authority = "$($sc.HostServiceAlias):$hostPort"
+                    $curlArgs = @('sandbox', 'exec', $sandboxName, '--no-tty', '--',
+                        $curlExe, '--disable', '--fail-with-body', '--silent', '--show-error', '--max-time', '15',
+                        '--write-out', '\nOPEN_SHELL_HTTP %{http_code}')
+                    $allowed = Invoke-NativeCaptured $cli ($curlArgs + "http://$authority/health") 25
+                    $allowed.Output | Set-Content -LiteralPath (Join-Path $resultDir 'host-service.proxy-allow.txt')
+                    $denied = Invoke-NativeCaptured $cli ($curlArgs + "http://$authority/unlisted") 25
+                    $denied.Output | Set-Content -LiteralPath (Join-Path $resultDir 'host-service.proxy-deny.txt')
+                    Assert-DirectHostPortDenied $sandboxName $curlExe $hostPort
                     if ($hostService.HasExited) { throw 'host-service fixture exited before scoring' }
-                    $reason = Test-HostServiceResult $DemoDir $hostNonce $hostRequests
-                    Ok "host-service: $reason"
-                    $results += [pscustomobject]@{ Scenario = $sc.Name; Result = 'PASS'; Reason = $reason }
+                    Test-HostServiceResult $allowed $denied $hostNonce $hostRequests
+                    $reason = 'host service response verified through proxy, unlisted path and direct host port denied'
+                    Ok "$($sc.Name): $reason"
+                    $results += [pscustomobject]@{ Scenario=$sc.Name; Result='PASS'; Reason=$reason }
                 } catch {
-                    Bad "host-service: $($_.Exception.Message)"
-                    $results += [pscustomobject]@{ Scenario = $sc.Name; Result = 'FAIL'; Reason = $_.Exception.Message }
+                    Bad "$($sc.Name): $($_.Exception.Message)"
+                    $results += [pscustomobject]@{ Scenario=$sc.Name; Result='FAIL'; Reason=$_.Exception.Message }
                 }
             } elseif ($sc.Kind -eq 'gateway-kill') {
                 try {
@@ -1501,22 +1525,22 @@ try {
                 }
             } elseif ($sc.Kind -eq 'socket-owner') {
                 try {
-                    if (-not (Wait-File $sc.ControlTarget 30)) { throw "parent cmd did not launch: $createOutStr" }
-                    $deadline = (Get-Date).AddSeconds(45)
-                    do {
-                        $curlError = Get-Content $sc.ErrorTarget -Raw -ErrorAction SilentlyContinue
-                        $response = (Test-Path -LiteralPath $sc.PosTarget) -and ((Get-Item $sc.PosTarget).Length -gt 0)
-                        if ($response -or $curlError) { break }
-                        Start-Sleep -Milliseconds 200
-                    } while ((Get-Date) -lt $deadline)
+                    if ($createExitCode -ne 0) { throw "sandbox create failed: $createOutStr" }
+                    $null = Wait-RuntimePhase $sandboxName 'Ready'
+                    $curl = Invoke-NativeCaptured $cli @('sandbox', 'exec', $sandboxName, '--no-tty', '--',
+                        $workload, '--launch-child', $curlExe, '--disable', '--fail', '--silent', '--show-error',
+                        '--max-time', '30', '--ssl-revoke-best-effort', '--variable', '%CURL_CA_BUNDLE',
+                        '--expand-cacert', '{{CURL_CA_BUNDLE}}', '--write-out', '\nOPEN_SHELL_CURL %{http_connect}|%{http_code}',
+                        'https://example.com/') 45
                     if ($sc.ExpectAllowed) {
-                        if ($createExitCode -ne 0 -or -not $response -or (Get-Item $sc.PosTarget).Length -eq 0) {
-                            $curlError = Get-Content $sc.ErrorTarget -Raw -ErrorAction SilentlyContinue
-                            throw "allowed child curl failed: $curlError $createOutStr"
+                        if ($curl.ExitCode -ne 0 -or $curl.Stdout -notmatch 'OPEN_SHELL_CURL 200\|200') {
+                            throw "allowed child curl failed (exit $($curl.ExitCode)): $($curl.Stderr.Trim())"
                         }
+                        Assert-UnlistedHostPortDenied $sandboxName $curlExe
                     } else {
-                        $curlError = Get-Content $sc.ErrorTarget -Raw -ErrorAction SilentlyContinue
-                        if ($response -or $curlError -notmatch '403') { throw "expected child curl policy denial: $curlError" }
+                        if ($curl.ExitCode -eq 0 -or $curl.Stdout -notmatch 'OPEN_SHELL_CURL 403\|000') {
+                            throw "expected child curl policy denial (exit $($curl.ExitCode)): $($curl.Output -join ' ')"
+                        }
                     }
                     Ok "$($sc.Name): socket-owning child curl policy verified"
                     $results += [pscustomobject]@{ Scenario=$sc.Name; Result='PASS'; Reason='child socket-owner policy verified' }
