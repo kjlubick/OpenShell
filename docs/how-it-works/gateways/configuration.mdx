@@ -1251,7 +1251,8 @@ The dedicated `openshell-windows-sandbox.exe` uses a Windows boundary library fo
 
 The Windows sandbox initiates its authenticated control connection to a generation-scoped loopback listener in the host isolation backend. This follows the Windows relay's connection direction without changing host firewall rules. TLS identity verification and supervisor bearer authentication remain required.
 
-The `windows` branch implementation temporarily asserts MXC outer-fence guarantees for compatibility testing. These assertions do not establish supervisor-only egress or verified live revocation. Workloads can bypass the proxy to reach other host-local services. Do not use this compatibility path as a production-qualified security boundary; passing E2E does not close these known gaps.
+Use Windows MXC for development and compatibility testing. Live revocation of
+network access remains unverified.
 
 #### Prepare the Windows host
 
@@ -1269,14 +1270,15 @@ Run the capability probe before creating a sandbox:
 & "C:\mxc\wxc-exec.exe" --probe
 ```
 
-The runtime pair requires native ProcessContainer host-loopback support.
-The probe must report `probes.baseContainerSupportsIngressHostLoopbackAllow`
-as `true`. A Windows build number alone does not establish support. If the
-capability is unavailable, use an MXC runtime and host that provide it;
-`prepare-system-drive` does not add it. The AppContainer + DACL fallback
-cannot supply this runtime pair's required ProcessContainer network boundary.
+Windows MXC requires native ProcessContainer support for the single-port
+proxy. If the probe reports `probes.baseContainerSupportsIdentitylessLoopbackProxy`, its
+value must be `true`. If that field is absent, check
+`probes.baseContainerSupportsIngressHostLoopbackAllow` for `true`.
+Run the [real MXC host-service check](https://github.com/NVIDIA/OpenShell/blob/windows/TESTING.md#native-windows-validation)
+to validate that the proxy can reach a registered host service.
 
 #### Configure MXC
+
 
 ```toml
 [openshell]
@@ -1304,7 +1306,6 @@ grpc_endpoint = ""
 backend = "process_container"
 pc_least_privilege = false
 pc_capabilities    = []
-pc_allow_local_network = true
 pc_minimal_env = false
 debug = false
 etw_audit = false
@@ -1318,7 +1319,62 @@ its driver table. Host filesystem grants rely on sandbox policy and a trusted
 gateway operator. Caller-supplied commands and directories still require
 `allow_driver_config = true`.
 
-The MXC driver requires MXC 1.0.0 and emits its stable directional network schema. Remove the retired `default_configuration_id` setting before upgrading; the gateway rejects it. The `isolation_session` backend remains unsupported.
+The MXC driver requires MXC 1.0.0 and emits its stable directional network
+schema. The `isolation_session` backend remains unsupported.
+
+Remove the retired `default_configuration_id` setting before upgrading. The
+gateway rejects it. You can also remove the legacy `pc_allow_local_network`
+setting. The gateway accepts it for compatibility and ignores its value.
+
+### Windows MXC Proxy-Only Networking
+
+Windows MXC requires the OpenShell proxy for outbound connections. The proxy
+checks the policy for the executable that opens the connection. A child
+process, such as `curl.exe` launched by `cmd.exe`, needs its own matching rule.
+
+If your workload uses localhost to connect processes within a sandbox, see
+the [Windows runtime limits](https://github.com/NVIDIA/OpenShell/blob/windows/WINDOWS.md#runtime-and-current-limits).
+
+To grant access to a particular host-local service, register its alias and port
+in the gateway configuration. This example registers `build-cache.mxc-host.invalid`
+as an alias for a service listening on `127.0.0.1:8080` on the MXC host. From
+inside the sandbox, use `http://build-cache.mxc-host.invalid:8080` to reach it through the proxy.
+
+```toml
+[openshell.drivers.mxc.pc_host_services]
+"build-cache.mxc-host.invalid" = 8080
+```
+
+Use a single lowercase DNS label followed by `.mxc-host.invalid` for each alias.
+Run the service on the registered port and protect it with its own access
+controls. Reserve the port for that service. Apply the configuration on gateway
+startup, then create a sandbox with an exact endpoint and executable rule.
+
+```yaml
+network_policies:
+  build_cache:
+    endpoints:
+      - host: build-cache.mxc-host.invalid
+        port: 8080
+        protocol: rest
+        enforcement: enforce
+        rules:
+          - allow:
+              method: GET
+              path: /health
+    binaries:
+      - path: 'C:\Windows\System32\curl.exe'
+```
+
+From PowerShell inside the sandbox, run the executable listed in the rule.
+The proxy connects to the registered service. Direct connections to the
+Windows host's service ports are blocked.
+
+```shell
+& 'C:\Windows\System32\curl.exe' http://build-cache.mxc-host.invalid:8080/health
+```
+
+### Windows MXC Workload Commands
 
 Supply the workload command and absolute working directory through
 `sandbox create --driver-config-json`. Both are required. From PowerShell,
@@ -1380,19 +1436,6 @@ UI; invalid settings fail before provisioning. Delete and recreate the sandbox
 to change UI settings. MXC advertises `openshell.policy.ui.v1` in its existing
 extension capabilities. The gateway rejects explicit UI policy, including
 `ui: {}`, when the selected driver does not advertise that capability.
-
-The driver assigns distinct Sandbox Protocol and proxy listeners plus fresh
-credentials to every generation. The host proxy rejects missing, invalid,
-duplicate, or cross-sandbox proxy credentials before forwarding. It resolves
-the socket-owning executable from the Windows kernel TCP table, hashes it,
-and rechecks ownership before policy evaluation. Allowing `cmd.exe` does not
-authorize a child `curl.exe`; missing, ambiguous, or changed socket ownership
-denies the request.
-
-MXC denies direct Internet egress and permits the `127.0.0.1/32` route used by
-the authenticated transport and proxy. That exception permits direct access
-to unrelated host-local services outside the proxy. Treat the gateway host
-as trusted; per-binary network rules govern traffic through the proxy.
 
 Attached provider credentials use the ordinary live supervisor refresh path. Static values stay in the host supervisor's endpoint-bound resolver and are injected only for matching requests. Dynamic token grants remain request-time operations in the host proxy.
 

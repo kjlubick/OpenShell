@@ -994,13 +994,23 @@ switch ($Action) {
         }
     }
     "test-mxc-network" {
-        foreach ($rustTarget in $targets) {
-            Assert-NativeTestTarget $rustTarget
-            foreach ($testName in @('pc_https_egress_reads_injected_ca_bundle', 'pc_proxy_scopes_network_policy_to_socket_owner')) {
-                Invoke-VsCargo -RustTarget $rustTarget `
-                    -Z3Scope None -CargoArgs "cargo test --release -p openshell-driver-mxc --test wxc_exec_real --target $rustTarget $testName -- --ignored --exact --test-threads=1 --nocapture" `
-                    -LogName "test-$rustTarget-$testName.log"
+        $previousRequireNetworkTests = $env:OPENSHELL_MXC_REQUIRE_NETWORK_TESTS
+        $env:OPENSHELL_MXC_REQUIRE_NETWORK_TESTS = '1'
+        try {
+            foreach ($rustTarget in $targets) {
+                Assert-NativeTestTarget $rustTarget
+                foreach ($testName in @(
+                    'pc_limits_host_loopback_to_configured_proxy_port',
+                    'pc_https_egress_reads_injected_ca_bundle',
+                    'pc_proxy_scopes_network_policy_to_socket_owner'
+                )) {
+                    Invoke-VsCargo -RustTarget $rustTarget `
+                        -Z3Scope None -CargoArgs "cargo test --release -p openshell-driver-mxc --test wxc_exec_real --target $rustTarget $testName -- --ignored --exact --test-threads=1 --nocapture" `
+                        -LogName "test-$rustTarget-$testName.log"
+                }
             }
+        } finally {
+            $env:OPENSHELL_MXC_REQUIRE_NETWORK_TESTS = $previousRequireNetworkTests
         }
     }
     "test-mxc-audit" {

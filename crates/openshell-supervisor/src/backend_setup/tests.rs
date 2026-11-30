@@ -629,6 +629,7 @@ fn standard_setup_decodes_native_descriptor_and_preserves_vm_identity() {
 #[cfg(target_os = "windows")]
 #[test]
 fn mxc_setup_preserves_admitted_identity_and_constructs_only_mxc() {
+    use openshell_mxc_boundary::launch::MxcControlSelector;
     use openshell_sandbox_backend::boundary_protocol::{
         SandboxRuntimeDescriptor, SandboxTlsClientConfig, SandboxTransport,
     };
@@ -659,10 +660,12 @@ fn mxc_setup_preserves_admitted_identity_and_constructs_only_mxc() {
     let launch = openshell_mxc_boundary::launch::MxcLaunchDescriptor {
         runtime: descriptor,
         proxy: openshell_mxc_boundary::launch::MxcProxyConfig {
-            bind_addr: "127.0.0.1:3128".parse().unwrap(),
+            bind_addr: "127.0.0.1:1".parse().unwrap(),
             authorization: "Basic test-generation-token".into(),
+            host_services: BTreeMap::new(),
             workload_binary: "C:/Windows/System32/cmd.exe".into(),
         },
+        control_selector: MxcControlSelector::new([31; 32]),
     };
     let descriptor = BackendDescriptor {
         backend_name: openshell_mxc_boundary::BACKEND_NAME.into(),
@@ -673,6 +676,27 @@ fn mxc_setup_preserves_admitted_identity_and_constructs_only_mxc() {
         openshell_mxc_boundary::BACKEND_NAME
     );
     assert!(mxc::MxcBackendSetup.decode(b"{}").is_err());
+    let mut invalid_launch = launch.clone();
+    invalid_launch.proxy.bind_addr.set_port(3128);
+    assert!(
+        mxc::MxcBackendSetup
+            .decode(&serde_json::to_vec(&invalid_launch).unwrap())
+            .is_err()
+    );
+    invalid_launch.proxy.bind_addr = launch.proxy.bind_addr;
+    invalid_launch.runtime.host_gateway_ip = Some(std::net::Ipv4Addr::LOCALHOST.into());
+    assert!(
+        mxc::MxcBackendSetup
+            .decode(&serde_json::to_vec(&invalid_launch).unwrap())
+            .is_err()
+    );
+    let mut legacy = serde_json::to_value(&launch).unwrap();
+    legacy.as_object_mut().unwrap().remove("control_selector");
+    assert!(
+        mxc::MxcBackendSetup
+            .decode(&serde_json::to_vec(&legacy).unwrap())
+            .is_err()
+    );
     let selected = SelectedBackend::select(
         &mxc::MxcBackendSetup,
         descriptor.clone(),

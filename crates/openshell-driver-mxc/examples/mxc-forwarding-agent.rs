@@ -33,6 +33,12 @@ fn main() -> std::io::Result<()> {
             );
             return Ok(());
         }
+        Some("--launch-child") if arguments.len() >= 3 => {
+            let status = std::process::Command::new(&arguments[2])
+                .args(&arguments[3..])
+                .status()?;
+            std::process::exit(status.code().unwrap_or(1));
+        }
         Some("--exit-on-file") if arguments.len() == 4 => {
             let mut launches = std::fs::OpenOptions::new()
                 .create(true)

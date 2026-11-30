@@ -5,6 +5,7 @@
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use openshell_isolation_interface::contract::{
@@ -15,12 +16,138 @@ use openshell_sandbox_backend::{
     BoundaryTransportConnector,
     boundary_protocol::{SandboxRuntimeDescriptor, SandboxTransport},
 };
+use subtle::ConstantTimeEq;
+use tokio::io::AsyncReadExt;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{OnceCell, mpsc};
+use tokio::task::JoinSet;
+
+use crate::launch::{CONTROL_PREFACE_LEN, MxcControlSelector};
 
 /// The Windows relay establishes control outward from MXC; preserve that
 /// direction without embedding supervision or policy in the compute driver.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct MxcReverseTcpConnector {
-    listener: tokio::sync::Mutex<Option<Arc<tokio::net::TcpListener>>>,
+    listener: OnceCell<Arc<TcpListener>>,
+    shared: SharedListener,
+}
+
+impl MxcReverseTcpConnector {
+    pub fn new(control_selector: MxcControlSelector) -> Self {
+        Self {
+            listener: Default::default(),
+            shared: SharedListener::new(control_selector),
+        }
+    }
+
+    pub fn proxy_streams(&self) -> Arc<tokio::sync::Mutex<mpsc::Receiver<TcpStream>>> {
+        self.shared.proxy_streams.clone()
+    }
+}
+
+#[derive(Debug)]
+struct SharedListener {
+    control_selector: MxcControlSelector,
+    senders: tokio::sync::Mutex<Option<(mpsc::Sender<TcpStream>, mpsc::Sender<TcpStream>)>>,
+    control_streams: tokio::sync::Mutex<mpsc::Receiver<TcpStream>>,
+    proxy_streams: Arc<tokio::sync::Mutex<mpsc::Receiver<TcpStream>>>,
+    dispatcher: OnceCell<tokio::task::JoinHandle<()>>,
+}
+
+impl SharedListener {
+    fn new(control_selector: MxcControlSelector) -> Self {
+        let (control_sender, control_streams) = mpsc::channel(8);
+        let (proxy_sender, proxy_streams) = mpsc::channel(64);
+        Self {
+            control_selector,
+            senders: tokio::sync::Mutex::new(Some((control_sender, proxy_sender))),
+            control_streams: tokio::sync::Mutex::new(control_streams),
+            proxy_streams: Arc::new(tokio::sync::Mutex::new(proxy_streams)),
+            dispatcher: OnceCell::new(),
+        }
+    }
+
+    async fn start(&self, listener: Arc<TcpListener>) {
+        self.dispatcher
+            .get_or_init(|| async {
+                let (control, proxy) = self.senders.lock().await.take().expect("router starts once");
+                let control_preface = self.control_selector.preface();
+                tokio::spawn(async move {
+                    let mut pending = JoinSet::new();
+                    let mut accept_errors = 0;
+                    loop {
+                        tokio::select! {
+                            incoming = listener.accept(), if pending.len() < 128 => {
+                                match incoming {
+                                    Ok((stream, _)) => {
+                                        accept_errors = 0;
+                                        pending.spawn(route_stream(
+                                            stream,
+                                            control_preface,
+                                            control.clone(),
+                                            proxy.clone(),
+                                        ));
+                                    }
+                                    Err(error) => {
+                                        accept_errors += 1;
+                                        if accept_errors >= 10 {
+                                            tracing::error!(%error, "MXC shared listener stopped accepting connections");
+                                            break;
+                                        }
+                                        tokio::time::sleep(Duration::from_millis(50)).await;
+                                    }
+                                }
+                            }
+                            _ = pending.join_next(), if !pending.is_empty() => {}
+                        }
+                    }
+                })
+            })
+            .await;
+    }
+
+    async fn accept_control(&self) -> std::io::Result<TcpStream> {
+        self.control_streams
+            .lock()
+            .await
+            .recv()
+            .await
+            .ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::BrokenPipe, "MXC control router stopped")
+            })
+    }
+}
+
+impl Drop for SharedListener {
+    fn drop(&mut self) {
+        if let Some(dispatcher) = self.dispatcher.get() {
+            dispatcher.abort();
+        }
+    }
+}
+
+async fn route_stream(
+    mut stream: TcpStream,
+    control_preface: [u8; CONTROL_PREFACE_LEN],
+    control: mpsc::Sender<TcpStream>,
+    proxy: mpsc::Sender<TcpStream>,
+) {
+    let classify = async {
+        let mut first_byte = [0];
+        if stream.peek(&mut first_byte).await? == 0 {
+            return Ok(None);
+        }
+        if first_byte[0] != control_preface[0] {
+            return Ok(Some(proxy));
+        }
+        let mut preface = [0; CONTROL_PREFACE_LEN];
+        stream.read_exact(&mut preface).await?;
+        Ok::<_, std::io::Error>(bool::from(preface.ct_eq(&control_preface)).then_some(control))
+    };
+    if let Ok(Ok(Some(destination))) = tokio::time::timeout(Duration::from_secs(2), classify).await
+    {
+        let _ = destination.try_send(stream);
+    }
 }
 
 #[async_trait]
@@ -54,37 +181,28 @@ impl BoundaryTransportConnector for MxcReverseTcpConnector {
                 "MXC reverse control requires a concrete loopback endpoint".into(),
             ));
         }
-        let listener = {
-            let mut current = self.listener.lock().await;
-            if let Some(listener) = current.as_ref() {
-                if listener
-                    .local_addr()
-                    .map_err(|e| BackendError::Unavailable(e.to_string()))?
-                    != *address
-                {
-                    return Err(BackendError::Descriptor(
-                        "MXC reverse control endpoint changed".into(),
-                    ));
-                }
-                listener.clone()
-            } else {
-                let listener =
-                    Arc::new(tokio::net::TcpListener::bind(address).await.map_err(|e| {
-                        BackendError::Unavailable(format!("bind MXC reverse control: {e}"))
-                    })?);
-                *current = Some(listener.clone());
-                listener
-            }
-        };
-        let (stream, _) =
-            tokio::time::timeout(std::time::Duration::from_secs(30), listener.accept())
-                .await
-                .map_err(|_| {
-                    BackendError::Unavailable("MXC reverse control accept timed out".into())
-                })?
-                .map_err(|e| {
-                    BackendError::Unavailable(format!("accept MXC reverse control: {e}"))
-                })?;
+        let listener = self
+            .listener
+            .get_or_try_init(|| async {
+                TcpListener::bind(address).await.map(Arc::new).map_err(|e| {
+                    BackendError::Unavailable(format!("bind MXC reverse control: {e}"))
+                })
+            })
+            .await?;
+        if listener
+            .local_addr()
+            .map_err(|e| BackendError::Unavailable(e.to_string()))?
+            != *address
+        {
+            return Err(BackendError::Descriptor(
+                "MXC reverse control endpoint changed".into(),
+            ));
+        }
+        self.shared.start(Arc::clone(listener)).await;
+        let stream = tokio::time::timeout(Duration::from_secs(30), self.shared.accept_control())
+            .await
+            .map_err(|_| BackendError::Unavailable("MXC reverse control accept timed out".into()))?
+            .map_err(|e| BackendError::Unavailable(format!("accept MXC reverse control: {e}")))?;
         openshell_core::net::set_tcp_nodelay_best_effort(&stream);
         // TLS peer verification and JWT authentication remain shared and mandatory.
         Ok(Box::new(stream))
@@ -146,6 +264,72 @@ mod tests {
     use super::*;
     use openshell_isolation_interface::contract::{BackendDescriptor, BackendRegistry};
 
+    #[tokio::test]
+    async fn shared_listener_routes_control_preface_and_retains_proxy_peer() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = Arc::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
+        let address = listener.local_addr().unwrap();
+        let selector = MxcControlSelector::new([31; 32]);
+        let shared = SharedListener::new(selector);
+        shared.start(listener).await;
+
+        let mut different_generation = TcpStream::connect(address).await.unwrap();
+        different_generation
+            .write_all(&MxcControlSelector::new([32; 32]).preface())
+            .await
+            .unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(3), different_generation.read_u8())
+            .await
+            .expect("unmatched selector should close the socket");
+        assert_eq!(
+            result.unwrap_err().kind(),
+            std::io::ErrorKind::UnexpectedEof
+        );
+
+        let mut control_client = TcpStream::connect(address).await.unwrap();
+        control_client.write_all(&selector.preface()).await.unwrap();
+        control_client.write_all(b"tls").await.unwrap();
+        let mut proxy_client = TcpStream::connect(address).await.unwrap();
+        proxy_client
+            .write_all(b"CONNECT host.test:22 HTTP/1.1\r\n\r\n")
+            .await
+            .unwrap();
+
+        let mut control = tokio::time::timeout(Duration::from_secs(3), shared.accept_control())
+            .await
+            .expect("control stream was not routed")
+            .unwrap();
+        assert_eq!(
+            control.peer_addr().unwrap(),
+            control_client.local_addr().unwrap()
+        );
+        let mut evidence = [0; 3];
+        control.read_exact(&mut evidence).await.unwrap();
+        assert_eq!(&evidence, b"tls");
+
+        let mut proxy = tokio::time::timeout(Duration::from_secs(3), async {
+            shared.proxy_streams.lock().await.recv().await
+        })
+        .await
+        .expect("proxy stream was not routed")
+        .unwrap();
+        assert_eq!(
+            proxy.peer_addr().unwrap(),
+            proxy_client.local_addr().unwrap()
+        );
+        let mut method = [0; 7];
+        proxy.read_exact(&mut method).await.unwrap();
+        assert_eq!(&method, b"CONNECT");
+
+        shared.dispatcher.get().unwrap().abort();
+        let result = tokio::time::timeout(Duration::from_secs(3), shared.accept_control())
+            .await
+            .expect("control stream should close when routing stops");
+        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::BrokenPipe);
+        assert!(shared.proxy_streams.lock().await.recv().await.is_none());
+    }
+
     fn backend() -> Arc<MxcRuntimeBackend> {
         Arc::new(MxcRuntimeBackend::new(
             Arc::new(Mutex::new(None)),
@@ -156,7 +340,9 @@ mod tests {
                 std::collections::HashMap::default(),
             ),
             openshell_core::jwt::SessionBearerTokenSlot::empty(),
-            Arc::new(MxcReverseTcpConnector::default()),
+            Arc::new(MxcReverseTcpConnector::new(MxcControlSelector::new(
+                [31; 32],
+            ))),
         ))
     }
 
@@ -236,7 +422,8 @@ mod tests {
             outer_fence: OuterFenceGuarantees::from_enforcement_evidence("test", [], b"test")
                 .unwrap(),
         };
-        let connector = Arc::new(MxcReverseTcpConnector::default());
+        let selector = MxcControlSelector::new([31; 32]);
+        let connector = Arc::new(MxcReverseTcpConnector::new(selector));
         for _ in 0..2 {
             let host_connector = connector.clone();
             let host_descriptor = descriptor.clone();
@@ -244,16 +431,17 @@ mod tests {
                 tokio::spawn(
                     async move { host_connector.connect(&host_descriptor).await.unwrap() },
                 );
-            let mut peer = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            let mut peer = tokio::time::timeout(Duration::from_secs(3), async {
                 loop {
-                    if let Ok(stream) = tokio::net::TcpStream::connect(address).await {
+                    if let Ok(stream) = TcpStream::connect(address).await {
                         break stream;
                     }
-                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    tokio::time::sleep(Duration::from_millis(10)).await;
                 }
             })
             .await
             .unwrap();
+            peer.write_all(&selector.preface()).await.unwrap();
             let mut stream = host.await.unwrap();
             peer.write_all(b"hello").await.unwrap();
             let mut received = [0; 5];

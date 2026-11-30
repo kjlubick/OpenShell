@@ -179,6 +179,15 @@ impl openshell_server::ComputeDriverFactory for MxcFactory {
     ) -> openshell_core::Result<openshell_server::ComputeDriverInstance> {
         let config: openshell_driver_mxc::MxcComputeConfig = context.driver_config()?;
         require_guest_tls_for_local_driver(&context, "mxc")?;
+        if config
+            .pc_host_services
+            .values()
+            .any(|port| *port == context.gateway_port())
+        {
+            return Err(openshell_core::Error::config(
+                "MXC host-local services cannot use the gateway listener port",
+            ));
+        }
         let backend = openshell_driver_mxc::MxcComputeBackend::for_gateway(
             context.gateway_name(),
             config,

@@ -65,18 +65,14 @@ firewall rule changes are required for this control path.
 
 ## Enforcement boundaries
 
-The current port temporarily asserts main's required outer-fence guarantees
-to permit Windows-branch compatibility testing. This is an unconditional
-MXC-only stub, not verified enforcement evidence or production qualification.
-Broad host-loopback access does not establish `NoUnmanagedEgressPath`, and
-live access revocation has no verified native evidence. The provisioning TODO
-tracks replacing these assertions with real enforcement. Audit metadata labels
-egress as `mxc-windows-parity-unverified-egress-stub`. AppContainer identity,
-authenticated transport, and generation checks remain required. Do not expose
-sensitive host-local services to workloads using this compatibility path.
+The Windows port temporarily asserts main's required outer-fence guarantees
+for compatibility testing. Audit metadata labels these unverified assertions
+as `mxc-windows-parity-unverified-egress-stub`. Live access revocation remains
+unverified. AppContainer identity, authenticated transport, and generation
+checks remain required.
 
 - MXC supplies the default-deny filesystem fence, AppContainer token, UI
-  policy, and loopback-only network fence.
+  policy, and network fence.
 - `openshell-windows-sandbox` consumes its bootstrap files before launching untrusted
   code, authenticates the paired supervisor, and terminates workloads when an
   authenticated supervisor cannot recover within the reconnect deadline.
@@ -87,8 +83,10 @@ sensitive host-local services to workloads using this compatibility path.
   Windows kernel TCP table, hashes it, and rechecks ownership before policy
   evaluation. Allowing a launcher such as `cmd.exe` does not authorize a child
   such as `curl.exe`; missing, ambiguous, or changed ownership denies the request.
-- The loopback fence permits `127.0.0.1/32`; it does not isolate unrelated host
-  services bound to that address. Treat the gateway host as trusted.
+- Native MXC restricts outgoing sandbox connections to the supervisor's shared
+  control and proxy listener. Register host-local services and grant access
+  through sandbox policy.
+  See [Windows MXC proxy-only networking](../../docs/how-it-works/gateways/configuration.mdx#windows-mxc-proxy-only-networking).
 - Host supervisor tokens and descriptors live beneath an owner-only Windows
   DACL. Boundary bootstrap secrets live in the ProcessContainer staging path
   and are deleted before workload launch.
@@ -118,7 +116,6 @@ grpc_endpoint = ""
 backend = "process_container"
 pc_least_privilege = false
 pc_capabilities = []
-pc_allow_local_network = true
 pc_minimal_env = false
 debug = false
 etw_audit = false
@@ -131,9 +128,9 @@ The host supervisor writes its proxy CA certificate and trust bundle to
 `proxy-tls\` in the sandbox's host state directory,
 `<state_dir>\<sandbox-id>\<generation>`, and deleting the sandbox removes them.
 
-MXC 1.0.0 is required. Pre-1.0 executors and the retired
-`default_configuration_id` setting are not supported; remove that setting
-before upgrading. Both live launches and standalone mapper output use the
+MXC 1.0.0 is required. Remove the retired `default_configuration_id` setting
+before upgrading. You can also remove the legacy `pc_allow_local_network`
+setting. Live launches and standalone mapper output use the
 stable directional `network.egress` / `network.ingress` schema. The standalone
 mapper emits numeric CIDRs and TCP ports, and reports DNS and L7 semantics as
 mapping losses; the host supervisor continues to enforce the full network policy.
@@ -362,10 +359,10 @@ capabilities are absent. A complete integration run still requires a qualified
 Windows MXC host; cross-compilation validates code shape but cannot validate
 ProcessContainer networking or DACL behavior.
 
-The real runtime requires native ProcessContainer directional egress and ingress
-host-loopback support, reported by `wxc-exec.exe --probe`. AppContainer fallback
-cannot supply these guarantees. Count test-internal `SKIP` messages separately
-from Cargo's passed count.
+The real runtime requires native ProcessContainer directional filtering and
+identity-less loopback support for the single-port proxy. Run
+`wxc-exec.exe --probe` and the `host-service` scenario to qualify the host.
+Count test-internal `SKIP` messages separately from Cargo's passed count.
 
 The E2E runner uses native release artifacts (override with `-BinaryDir`), OpenSSL
 on PATH for disposable Ed25519 keys, and per-run writable fixtures under
@@ -408,12 +405,11 @@ unique GET responses through gateway host-based routing. It deletes the endpoint
 and requires HTTP 404 afterward. Requests connect only to the gateway with the
 exposed URL's Host header, so no wildcard DNS setup is required.
 
-The default `host-service` scenario runs an HTTP fixture on host `127.0.0.1`
-and a dynamic port. A real MXC workload makes two direct curl requests; both
-must return the fixture's nonce and appear in its host-side request log. The
-host service is checked before launch and stopped after testing. Select it with
-`-Scenario host-service`; no Internet access, LAN address, or firewall changes
-are required. This verifies direct localhost connectivity.
+The default `host-service` scenario registers an HTTP fixture on a dynamic
+host loopback port. From a real MXC workload, the authorized request to
+`/health` must return the fixture's nonce. The proxy must deny `/unlisted` with
+HTTP 403, and the MXC fence must block a direct connection to the same service.
+Select `-Scenario host-service` to run this check without Internet access.
 
 The default `gateway-kill` scenario checks sandbox cleanup when the gateway dies
 without warning. It creates a sandbox with a long-running workload, records the

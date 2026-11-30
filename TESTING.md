@@ -110,8 +110,12 @@ mise run --skip-tools windows:e2e:mxc
 
 Use `windows:test:mxc-real:arm64` on ARM64. The real-runtime unit tests can
 report `SKIP` when the executor or backend is absent; E2E returns nonzero
-when required runtime coverage is missing. Report passed, failed, and
-skipped/ignored executions separately, including why any probe gated coverage.
+when required runtime coverage is missing. The default `host-service` scenario
+checks a registered service through the proxy, a denied HTTP path, and a
+blocked direct connection to the host service port. For a focused run, select
+`-Scenario host-service` on the [MXC E2E runner](https://github.com/NVIDIA/OpenShell/tree/windows/crates/openshell-driver-mxc#local-windows-host).
+Report passed, failed, and skipped/ignored executions separately, including
+why any probe gated coverage.
 Passing E2E does not qualify the [known Windows enforcement gaps](WINDOWS.md#runtime-and-current-limits).
 See the [Windows test task definitions](https://github.com/NVIDIA/OpenShell/blob/windows/tasks/windows.toml)
 for boundary, loopback, network, and audit suites.
