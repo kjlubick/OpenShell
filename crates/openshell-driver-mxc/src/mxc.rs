@@ -42,17 +42,6 @@ pub struct MxcFilesystem {
     pub denied_paths: Vec<String>,
 }
 
-/// Network redirect fragment emitted when governed egress is enabled.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MxcNetwork {
-    pub egress_default: String,
-    pub proxy: Option<SocketAddr>,
-    /// When true, emits permissive MXC 1.0 directional ingress and host loopback.
-    /// Required for node.js to initialize inside a processcontainer — without
-    /// it, node.exe DLL initialization fails with `STATUS_DLL_INIT_FAILED`.
-    pub allow_local_network: bool,
-}
-
 /// Directional clipboard access in the MXC top-level `ui` policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MxcClipboardAccess {
@@ -135,34 +124,17 @@ fn redact_env_for_debug(config: &serde_json::Value) -> serde_json::Value {
     redacted
 }
 
-fn network_json(network: &MxcNetwork) -> serde_json::Value {
-    let mut value = if network.proxy.is_some() {
-        // Use direct loopback egress rather than runtimeConfig.networkProxy proxy
-        // mode. Proxy mode routes all outbound TCP through processmodel.dll's WFP
-        // redirect, which can block the authenticated Sandbox Protocol and
-        // explicit proxy connections to their host loopback listeners. Limit the
-        // exception to 127.0.0.1/32 rather than the broader 127.0.0.0/8 range.
-        // PSEC tier is still selected because requires_psec_networking() returns
-        // true when egress.allow is non-empty (no NetworkIsolationSetAppContainerConfig
-        // call needed — no elevation required).
-        //
-        // Deliberately no `ports` restriction: the authenticated Sandbox
-        // Protocol listener, generation-scoped supervisor proxy, and dynamic
-        // forwarding listeners all use independently allocated loopback ports.
-        serde_json::json!({
-            "egress": {
-                "default": "deny",
-                "allow": [{"to": [{"cidr": "127.0.0.1/32"}]}]
-            },
-            "ingress": { "default": "allow", "hostLoopback": "allow" },
-        })
-    } else {
-        serde_json::json!({ "egress": { "default": network.egress_default } })
-    };
-    if network.proxy.is_none() && network.allow_local_network {
-        value["ingress"] = serde_json::json!({ "default": "allow", "hostLoopback": "allow" });
-    }
-    value
+/// Configure native MXC egress for the single supervisor endpoint.
+/// The unpackaged supervisor needs the ingress loopback capability. MXC's
+/// networkProxy setting limits outbound connections to the exact address and port.
+pub(crate) fn apply_proxy_network(config: &mut serde_json::Value, proxy_addr: SocketAddr) {
+    config["network"] = serde_json::json!({
+        "egress": { "default": "deny" },
+        "ingress": { "default": "allow", "hostLoopback": "allow" },
+    });
+    config["runtimeConfig"] = serde_json::json!({
+        "networkProxy": format!("http://{proxy_addr}"),
+    });
 }
 
 pub fn oneshot_config_json(
@@ -170,7 +142,7 @@ pub fn oneshot_config_json(
     filesystem: &MxcFilesystem,
     pc: &MxcProcessContainer,
     process: &MxcProcess,
-    network: Option<&MxcNetwork>,
+    proxy_addr: SocketAddr,
     ui: Option<&MxcUi>,
 ) -> serde_json::Value {
     let mut filesystem_json = serde_json::Map::new();
@@ -216,9 +188,7 @@ pub fn oneshot_config_json(
     if !filesystem.denied_paths.is_empty() {
         config["fallback"] = serde_json::json!({ "allowDaclMutation": false });
     }
-    if let Some(network) = network {
-        config["network"] = network_json(network);
-    }
+    apply_proxy_network(&mut config, proxy_addr);
     // Root-level ui section required by mxc-fixes-env-vars build. Comes from
     // the typed SandboxPolicy via `ui` -- EmbeddedPolicyMapper always
     // populates this for process_container (with restrictive defaults --
@@ -332,7 +302,7 @@ impl WxcExecInvoker {
         filesystem: MxcFilesystem,
         pc: MxcProcessContainer,
         process: MxcProcess,
-        network: Option<MxcNetwork>,
+        proxy_addr: SocketAddr,
         ui: Option<MxcUi>,
         job: &crate::job::GenerationJob,
     ) -> Result<GenerationChild, InvokerError> {
@@ -341,7 +311,7 @@ impl WxcExecInvoker {
             &filesystem,
             &pc,
             &process,
-            network.as_ref(),
+            proxy_addr,
             ui.as_ref(),
         );
         if self.mock {
@@ -472,45 +442,28 @@ mod tests {
     }
 
     #[test]
-    fn network_json_emits_directional_format() {
-        // MXC 1.0.0: egress/ingress replaces the legacy
-        // defaultPolicy / allowedHosts / proxy.localhost shape.
-        let network = MxcNetwork {
-            egress_default: "deny".into(),
-            proxy: Some("127.0.0.1:18080".parse().unwrap()),
-            allow_local_network: false,
-        };
-        let value = network_json(&network);
-        // Loopback-allow mode: egress.default="deny" with 127.0.0.1/32 allow rule.
-        // Allows the sandbox to reach its authenticated host-side listeners
-        // without enabling direct Internet access.
-        assert_eq!(value["egress"]["default"], "deny");
-        assert_eq!(value["egress"]["allow"][0]["to"][0]["cidr"], "127.0.0.1/32");
-        // ingress.hostLoopback="allow" grants networkLoopback PSEC capability.
-        assert_eq!(value["ingress"]["default"], "allow");
-        assert_eq!(value["ingress"]["hostLoopback"], "allow");
-        assert!(value.get("proxy").is_none());
-        assert!(value.get("defaultPolicy").is_none());
-    }
-
-    #[test]
-    fn oneshot_config_json_omits_network_without_proxy() {
-        let filesystem = MxcFilesystem {
-            readwrite_paths: vec!["C:\\work\\demo".into()],
-            readonly_paths: Vec::new(),
-            denied_paths: Vec::new(),
-        };
-        let pc = MxcProcessContainer::default();
-        let process = MxcProcess {
-            command_line: "cmd /c exit 0".into(),
-            cwd: "C:\\work\\demo".into(),
-            env: Vec::new(),
-            timeout: 0,
-        };
-        let config = oneshot_config_json("sb-1", &filesystem, &pc, &process, None, None);
-
-        assert!(config.get("network").is_none());
-        assert!(config.get("ui").is_none());
+    fn proxy_only_request_has_no_direct_egress_allow() {
+        let config = oneshot_config_json(
+            "sb-1",
+            &MxcFilesystem::default(),
+            &MxcProcessContainer::default(),
+            &MxcProcess {
+                command_line: "cmd /c exit 0".into(),
+                cwd: "C:\\work".into(),
+                env: vec![],
+                timeout: 0,
+            },
+            "127.0.0.1:18080".parse().unwrap(),
+            None,
+        );
+        assert_eq!(
+            config["network"]["egress"],
+            serde_json::json!({ "default": "deny" })
+        );
+        assert_eq!(
+            config["runtimeConfig"]["networkProxy"],
+            "http://127.0.0.1:18080"
+        );
     }
 
     #[test]
@@ -528,7 +481,14 @@ mod tests {
             clipboard: MxcClipboardAccess::Write,
             injection: true,
         };
-        let config = oneshot_config_json("sb-ui", &filesystem, &pc, &process, None, Some(&ui));
+        let config = oneshot_config_json(
+            "sb-ui",
+            &filesystem,
+            &pc,
+            &process,
+            "127.0.0.1:18080".parse().unwrap(),
+            Some(&ui),
+        );
 
         assert_eq!(config["ui"]["disable"], false);
         assert_eq!(config["ui"]["clipboard"], "write");

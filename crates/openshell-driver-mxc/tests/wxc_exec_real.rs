@@ -324,38 +324,132 @@ fn dryrun_rejects_unknown_containment() {
     assert_ne!(code, 0, "unknown containment 'nonsense' should be rejected");
 }
 
+/// Bind a loopback listener and return its assigned port.
+///
+/// The `:0` suffix asks Windows to choose an available TCP port. The port
+/// stays reserved for the lifetime of the returned listener.
+fn bind_loopback_listener() -> (std::net::TcpListener, u16) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+    let port = listener
+        .local_addr()
+        .expect("read loopback listener address")
+        .port();
+    (listener, port)
+}
+
+/// A proxy-only ProcessContainer can reach the configured listener and no
+/// other host listener, even when both are healthy and bound to loopback.
+#[test]
+#[ignore = "requires real wxc-exec with native proxy-only egress"]
+fn pc_limits_host_loopback_to_configured_proxy_port() {
+    let wxc = wxc_path().expect("proxy-only qualification requires wxc-exec");
+    probe_processcontainer(&wxc).expect("native ProcessContainer must be live");
+    let (allowed, allowed_port) = bind_loopback_listener();
+    let (unlisted, unlisted_port) = bind_loopback_listener();
+    let (_temp, cwd) = temp_fixture();
+    let script = format!(
+        r"
+function Test-ConnectionPort([int]$port) {{
+    $client = [Net.Sockets.TcpClient]::new()
+    try {{
+        $client.ConnectAsync('127.0.0.1', $port).Wait(3000) -and $client.Connected
+    }} catch {{ $false }} finally {{ $client.Dispose() }}
+}}
+if (-not (Test-ConnectionPort {allowed_port})) {{
+    # The configured proxy port should be reachable.
+    exit 1
+}}
+if (Test-ConnectionPort {unlisted_port}) {{
+    # MXC should block the unlisted host port.
+    exit 2
+}}
+exit 0
+"
+    );
+    // MXC takes the workload command as one string. PowerShell's
+    // -EncodedCommand carries the multiline script as a single argument
+    // and expects Base64-encoded UTF-16LE bytes.
+    let script_bytes: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let script_arg = base64::engine::general_purpose::STANDARD.encode(script_bytes);
+    let command = format!("powershell.exe -NoProfile -NonInteractive -EncodedCommand {script_arg}");
+    let config = serde_json::json!({
+        "version": "1.0.0",
+        "containerId": "test-proxy-only-scope",
+        "containment": "processcontainer",
+        "process": { "commandLine": command, "cwd": cwd, "timeout": 15_000 },
+        "filesystem": { "readwritePaths": [cwd] },
+        "ui": { "disable": false, "clipboard": "none", "injection": false },
+        "network": {
+            "egress": { "default": "deny" },
+            "ingress": { "default": "allow", "hostLoopback": "allow" }
+        },
+        "runtimeConfig": { "networkProxy": format!("http://127.0.0.1:{allowed_port}") }
+    });
+    // wxc-exec's --config-base64 takes the entire JSON configuration.
+    let encoded = base64::engine::general_purpose::STANDARD.encode(config.to_string());
+    let result = Command::new(wxc)
+        .args(["--config-base64", &encoded])
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "sandbox TCP probe failed ({})\n\
+         exit 1: could not connect to configured port {allowed_port}\n\
+         exit 2: connected to unlisted port {unlisted_port}\n\
+         stdout:\n{}\nstderr:\n{}",
+        result.status,
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    );
+    allowed.set_nonblocking(true).unwrap();
+    unlisted.set_nonblocking(true).unwrap();
+    // Verify that the probe's connection reached the host listener.
+    let allowed_connection = allowed.accept();
+    assert!(
+        allowed_connection.is_ok(),
+        "expected the probe to reach configured host port {allowed_port}, got {allowed_connection:?}"
+    );
+    // Verify no connection actually made it to the unlisted port.
+    let unlisted_connection = unlisted.accept();
+    assert!(
+        matches!(&unlisted_connection, Err(error) if error.kind() == std::io::ErrorKind::WouldBlock),
+        "expected no connection on unlisted host port {unlisted_port}, got {unlisted_connection:?}"
+    );
+}
+
 /// Exercise both sides of child-process attribution through the authenticated gateway harness.
 #[test]
 #[ignore = "requires real wxc-exec, native release binaries, and outbound HTTPS"]
 fn pc_proxy_scopes_network_policy_to_socket_owner() {
     let wxc = wxc_path().expect("real MXC socket-owner qualification requires wxc-exec");
     probe_processcontainer(&wxc).expect("native ProcessContainer must be live");
-    probe_processcontainer_host_loopback(&wxc).expect("native governed loopback must be available");
+    probe_processcontainer_loopback_proxy(&wxc)
+        .expect("native governed loopback must be available");
+
+    let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let harness = repo.join("crates/openshell-driver-mxc/examples/run-mxc-e2e.ps1");
+    let target = if cfg!(target_arch = "aarch64") {
+        "aarch64-pc-windows-msvc"
+    } else {
+        "x86_64-pc-windows-msvc"
+    };
+    let target_root =
+        std::env::var_os("CARGO_TARGET_DIR").map_or_else(|| repo.join("target"), PathBuf::from);
+    let binary_dir = std::env::var_os("OPENSHELL_MXC_TEST_BINARY_DIR")
+        .map_or_else(|| target_root.join(target).join("release"), PathBuf::from);
+
     for scenario in [
         "socket-owner-allow",
         "socket-owner-normalized",
         "socket-owner-normalized-default",
         "socket-owner-deny",
     ] {
+        // Each run gets its own gateway port and temporary workspace.
         let directory = tempfile::tempdir().unwrap();
-        let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let target = if cfg!(target_arch = "aarch64") {
-            "aarch64-pc-windows-msvc"
-        } else {
-            "x86_64-pc-windows-msvc"
-        };
-        let target_root =
-            std::env::var_os("CARGO_TARGET_DIR").map_or_else(|| repo.join("target"), PathBuf::from);
-        let binary_dir = std::env::var_os("OPENSHELL_MXC_TEST_BINARY_DIR")
-            .map_or_else(|| target_root.join(target).join("release"), PathBuf::from);
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+        let (_, port) = bind_loopback_listener();
         let result = Command::new("powershell.exe")
             .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
-            .arg(repo.join("crates/openshell-driver-mxc/examples/run-mxc-e2e.ps1"))
+            .arg(&harness)
             .args(["-Scenario", scenario, "-Port", &port.to_string()])
             .arg("-WxcExecPath")
             .arg(&wxc)
@@ -388,7 +482,7 @@ fn dryrun_accepts_split_policy_output() {
         eprintln!("SKIP: wxc-exec not found");
         return;
     };
-    if let Err(reason) = probe_processcontainer_host_loopback(&wxc) {
+    if let Err(reason) = probe_processcontainer_loopback_proxy(&wxc) {
         eprintln!("SKIP: processcontainer governed egress unavailable: {reason}");
         return;
     }
@@ -414,53 +508,28 @@ fn dryrun_accepts_split_policy_output() {
 
     let result = openshell_driver_mxc::split_policy(&policy, &opts)
         .expect("split_policy must return Some when proxy_redirect is set");
-    // There should be no error losses on the processcontainer split path.
     let error_losses: Vec<_> = result
         .loss
         .iter()
-        .filter(|l| l.severity == "error")
+        .filter(|item| item.severity == "error")
         .collect();
-    if !error_losses.is_empty() {
-        eprintln!(
-            "split_policy emitted {} error loss item(s); proceeding to dry-run:\n{:#?}",
-            error_losses.len(),
-            error_losses
-        );
-    }
+    assert!(
+        error_losses.is_empty(),
+        "split_policy emitted errors:\n{error_losses:#?}"
+    );
 
     let mxc_config = result.mxc_config;
     assert_eq!(mxc_config["version"], "1.0.0");
-    assert_eq!(mxc_config["network"]["egress"]["default"], "deny");
     assert_eq!(
-        mxc_config["network"]["egress"]["allow"][0]["to"][0]["cidr"],
-        "127.0.0.1/32"
+        mxc_config["network"]["egress"],
+        serde_json::json!({ "default": "deny" })
     );
-    assert!(mxc_config.get("runtimeConfig").is_none());
+    assert_eq!(
+        mxc_config["runtimeConfig"]["networkProxy"],
+        "http://127.0.0.1:18080"
+    );
 
-    // --dry-run also resolves host capabilities; it is not schema-only.
-    // Verify explicit rejection on an AppContainer-only host rather than
-    // weakening the mapper's required loopback fence to obtain a green test.
-    let probe = Command::new(&wxc)
-        .arg("--probe")
-        .output()
-        .expect("MXC probe");
-    let probe_json = serde_json::from_slice::<serde_json::Value>(&probe.stdout).ok();
-    let loopback_supported = probe_json
-        .as_ref()
-        .and_then(|value| value.pointer("/probes/baseContainerSupportsIngressHostLoopbackAllow"))
-        .and_then(serde_json::Value::as_bool);
     let (code, stdout, stderr) = dry_run(&wxc, &mxc_config);
-    if loopback_supported == Some(false) {
-        assert_ne!(code, 0, "unsupported host must reject the loopback fence");
-        assert!(
-            stderr.contains("hostLoopback"),
-            "unexpected rejection: {stderr}"
-        );
-        eprintln!(
-            "SKIP: positive split-policy admission requires native host-loopback support; unsupported-host rejection verified"
-        );
-        return;
-    }
     assert_eq!(
         code,
         0,
@@ -639,10 +708,9 @@ fn probe_processcontainer(wxc: &PathBuf) -> Result<(), String> {
     Ok(())
 }
 
-/// Probe the released binary's native host-loopback capability separately from
-/// ordinary `ProcessContainer` support. Schema validation also checks requested
-/// platform capabilities, so loopback-dependent tests require a positive probe.
-fn probe_processcontainer_host_loopback(wxc: &Path) -> Result<(), String> {
+/// Check support for the native host proxy. Released MXC 1.0 builds without
+/// the dedicated field use the baseline host-loopback capability.
+fn probe_processcontainer_loopback_proxy(wxc: &Path) -> Result<(), String> {
     if std::env::var("OPENSHELL_MXC_MOCK_WXC").is_ok_and(|v| v == "1") {
         return Err(
             "OPENSHELL_MXC_MOCK_WXC=1 is set — unset it before running real enforcement tests"
@@ -665,19 +733,24 @@ fn probe_processcontainer_host_loopback(wxc: &Path) -> Result<(), String> {
 
     let probe: serde_json::Value = serde_json::from_slice(&out.stdout)
         .map_err(|e| format!("could not parse wxc-exec --probe JSON: {e}"))?;
-    let supported = probe
-        .pointer("/probes/baseContainerSupportsIngressHostLoopbackAllow")
-        .and_then(serde_json::Value::as_bool)
-        .ok_or_else(|| {
-            "wxc-exec --probe omitted baseContainerSupportsIngressHostLoopbackAllow".to_string()
-        })?;
+    let (capability, supported) = [
+        "baseContainerSupportsIdentitylessLoopbackProxy",
+        "baseContainerSupportsIngressHostLoopbackAllow",
+    ]
+    .into_iter()
+    .find_map(|capability| {
+        probe["probes"][capability]
+            .as_bool()
+            .map(|supported| (capability, supported))
+    })
+    .ok_or_else(|| "wxc-exec --probe omitted native host proxy capabilities".to_string())?;
     if supported {
         return Ok(());
     }
 
     let tier = probe["tier"].as_str().unwrap_or("unknown");
     Err(format!(
-        "wxc-exec --probe reports baseContainerSupportsIngressHostLoopbackAllow=false \
+        "wxc-exec --probe reports {capability}=false \
          for isolation tier {tier}"
     ))
 }
@@ -868,24 +941,33 @@ fn pc_oneshot_in_policy_write_succeeds() {
 #[test]
 #[ignore = "requires real wxc-exec and outbound HTTPS"]
 fn pc_https_egress_reads_injected_ca_bundle() {
+    let skip = |reason: &str| {
+        assert!(
+            !std::env::var("OPENSHELL_MXC_REQUIRE_NETWORK_TESTS").is_ok_and(|value| value == "1"),
+            "HTTPS CA test is required: {reason}"
+        );
+        eprintln!("SKIP: {reason}");
+    };
     let Some(wxc) = wxc_path() else {
-        eprintln!("SKIP: wxc-exec not found");
+        skip("wxc-exec not found");
         return;
     };
 
     if let Err(reason) = probe_processcontainer(&wxc) {
-        eprintln!("SKIP: processcontainer not live: {reason}");
+        skip(&format!("processcontainer not live: {reason}"));
         return;
     }
-    if let Err(reason) = probe_processcontainer_host_loopback(&wxc) {
-        eprintln!("SKIP: processcontainer host loopback not live: {reason}");
+    if let Err(reason) = probe_processcontainer_loopback_proxy(&wxc) {
+        skip(&format!(
+            "processcontainer loopback proxy unavailable: {reason}"
+        ));
         return;
     }
 
     let system_root = std::env::var("SYSTEMROOT").expect("SYSTEMROOT must be set on Windows");
     let curl = PathBuf::from(system_root).join("System32").join("curl.exe");
     if !curl.exists() {
-        eprintln!("SKIP: Windows curl.exe not found at {}", curl.display());
+        skip(&format!("Windows curl.exe not found at {}", curl.display()));
         return;
     }
 
@@ -902,11 +984,7 @@ fn pc_https_egress_reads_injected_ca_bundle() {
     };
     let binaries = std::env::var_os("OPENSHELL_MXC_TEST_BINARY_DIR")
         .map_or_else(|| target_root.join(target).join("release"), PathBuf::from);
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .expect("allocate HTTPS fixture gateway port")
-        .local_addr()
-        .unwrap()
-        .port();
+    let (_, port) = bind_loopback_listener();
     let result = Command::new("powershell.exe")
         .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
         .arg(repo.join("crates/openshell-driver-mxc/examples/run-mxc-e2e.ps1"))

@@ -22,10 +22,13 @@ through an authenticated explicit proxy. Workloads must support that proxy.
 MXC maps filesystem and UI policy to native controls. This implementation is
 under development and is not a production-qualified security boundary:
 
-- Outer-fence guarantees are temporarily asserted for compatibility testing.
-  Exclusive supervisor-mediated egress and live access revocation are unverified.
-- The loopback exception can expose unrelated host-local services to workloads.
-  Treat the gateway host as trusted.
+- OpenShell has yet to verify that removing a network rule revokes access in
+  a running Windows sandbox.
+- Windows MXC requires the OpenShell proxy for outbound connections. To reach
+  a service on the Windows host, register an alias in the gateway configuration
+  and allow it in the sandbox's network policy.
+- Workloads that rely on direct localhost connections between processes in the
+  same sandbox may lose that connectivity.
 - Foreground main-process attachment and ConPTY resize are unavailable. Create
   command workloads with `--detach`.
 - Gateway exit ends sandbox workloads, and there is no restart recovery. When
@@ -108,8 +111,13 @@ and configure its absolute path.
 & "C:\mxc\wxc-exec.exe" --probe
 ```
 
-`probes.baseContainerSupportsIngressHostLoopbackAllow` must be `true`.
-A Windows version number alone does not establish runtime compatibility.
+Windows MXC requires native ProcessContainer support for the single-port
+proxy. If the probe reports `probes.baseContainerSupportsIdentitylessLoopbackProxy`, its
+value must be `true`. If that field is absent, check
+`probes.baseContainerSupportsIngressHostLoopbackAllow` for `true`.
+Run the [real MXC host-service check](TESTING.md#native-windows-validation)
+to validate that the proxy can reach a registered host service.
+
 Configure `compute_driver = "mxc"` and use the matching
 [Windows gateway configuration](https://github.com/NVIDIA/OpenShell/blob/windows/docs/how-it-works/gateways/configuration.mdx#configure-mxc)
 and [example gateway TOML](https://github.com/NVIDIA/OpenShell/blob/windows/crates/openshell-driver-mxc/examples/mxc-gateway.toml).
@@ -149,6 +157,8 @@ Follow [native Windows validation](https://github.com/NVIDIA/OpenShell/blob/wind
 for native x64 or ARM64 lint, build, unit tests, and real MXC tests. Cross-building
 ARM64 on x64 does not run native ARM64 tests. Real MXC tests and E2E require a
 capable host; record probe-gated skips separately from passes.
+Run the `host-service` scenario to verify that the proxy reaches a registered
+Windows host service and MXC blocks direct access to its port.
 
 The [Windows CI guidance](https://github.com/NVIDIA/OpenShell/blob/windows/CI.md#windows-validation)
 describes opt-in PR checks and branch builds. A successful compilation or an

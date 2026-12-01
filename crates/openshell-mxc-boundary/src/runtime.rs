@@ -80,13 +80,14 @@ pub fn run_boundary(config_path: &Path) -> Result<(), String> {
             }
         };
         let tls = Arc::new(load_tls_server_config(&tls)?);
+        let control_preface = config.control_selector.preface();
         let boundary = Arc::new(BoundaryRuntime::new(config, runtime_directory)?);
         tracing::info!(%address, "MXC Sandbox Protocol reverse control ready");
         loop {
             // Match the windows branch relay: MXC dials the host, avoiding
             // host-to-AppContainer inbound authorization requirements. TLS
             // roles do not change: this boundary still proves its pinned identity.
-            let stream =
+            let mut stream =
                 match openshell_core::net::connect_tcp_nodelay_best_effort(&[address]).await {
                     Ok(stream) => stream,
                     Err(error) => {
@@ -99,6 +100,9 @@ pub fn run_boundary(config_path: &Path) -> Result<(), String> {
             let boundary = boundary.clone();
             {
                 let result = async {
+                    tokio::io::AsyncWriteExt::write_all(&mut stream, &control_preface)
+                        .await
+                        .map_err(|error| format!("write MXC control preface: {error}"))?;
                     let stream =
                         tokio::time::timeout(Duration::from_secs(5), acceptor.accept(stream))
                             .await

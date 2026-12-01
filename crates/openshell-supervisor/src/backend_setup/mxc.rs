@@ -23,6 +23,7 @@ impl BackendSetup for MxcBackendSetup {
         payload: &[u8],
     ) -> Result<(LaunchIdentity, Box<dyn PreparedBackend>), BackendError> {
         let descriptor = MxcLaunchDescriptor::decode(payload)?;
+        let connector = Arc::new(MxcReverseTcpConnector::new(descriptor.control_selector));
         let identity = LaunchIdentity {
             sandbox_id: descriptor.runtime.boundary_id.clone(),
             generation: descriptor.runtime.generation.clone(),
@@ -34,7 +35,7 @@ impl BackendSetup for MxcBackendSetup {
             identity,
             Box::new(MxcLaunch {
                 descriptor,
-                connector: Arc::new(MxcReverseTcpConnector::default()),
+                connector,
             }),
         ))
     }
@@ -100,8 +101,10 @@ impl PreparedBackend for MxcLaunch {
             payload,
             proxy_listener: Some(ProxyListenerConfig {
                 bind_addr: proxy.bind_addr,
+                host_services: proxy.host_services,
                 authorization: proxy.authorization.into(),
                 identity_resolver,
+                streams: Some(self.connector.proxy_streams()),
             }),
             backend: Arc::new(MxcRuntimeBackend::new(
                 services.ca_file_paths,

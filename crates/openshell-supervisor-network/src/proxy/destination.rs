@@ -9,14 +9,17 @@
 //! Shared external destination validation and upstream dial boundary.
 
 use super::{
-    BLOCKED_CONTROL_PLANE_PORTS, DestinationCheckError, implicit_allowed_ips_for_ip_host,
-    is_cloud_metadata_ip, is_host_gateway_alias, is_link_local_ip, parse_allowed_ips,
-    resolve_and_check_allowed_ips, resolve_and_check_declared_endpoint,
-    resolve_and_check_trusted_gateway, resolve_and_reject_internal,
+    DestinationCheckError, implicit_allowed_ips_for_ip_host, is_cloud_metadata_ip,
+    is_host_gateway_alias, is_link_local_ip, parse_allowed_ips, resolve_and_check_allowed_ips,
+    resolve_and_check_declared_endpoint, resolve_and_check_trusted_gateway,
+    resolve_and_reject_internal,
 };
 use ipnet::IpNet;
-use openshell_core::net::{connect_tcp_nodelay_best_effort, is_always_blocked_ip, is_internal_ip};
-use std::net::{IpAddr, SocketAddr};
+use openshell_core::net::{
+    BLOCKED_CONTROL_PLANE_PORTS, connect_tcp_nodelay_best_effort, is_always_blocked_ip,
+    is_internal_ip,
+};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use tokio::net::TcpStream;
 
 /// Address-validation mode selected from the current endpoint configuration.
@@ -33,6 +36,8 @@ pub(crate) enum AddressAuthorization {
     /// authority for this mapping, so the supervisor does not consult its own
     /// resolver before dialing it.
     BackendPinnedGateway(IpAddr),
+    /// Fixed loopback socket from the authenticated MXC proxy's host registry.
+    RegisteredHostService(SocketAddrV4),
     /// Addresses already resolved and authorized by policy DNS. This mode must
     /// never resolve `DestinationRequest::host` again before constructing the
     /// unopened connector.
@@ -44,6 +49,15 @@ pub(crate) enum AddressAuthorization {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DestinationValidationPlan {
     pub(crate) address_authorization: AddressAuthorization,
+}
+
+impl DestinationValidationPlan {
+    pub(super) fn is_host_service(&self) -> bool {
+        matches!(
+            self.address_authorization,
+            AddressAuthorization::RegisteredHostService(_)
+        )
+    }
 }
 
 /// Inputs needed to apply the current SSRF and endpoint destination policy.
@@ -66,6 +80,7 @@ pub(crate) enum DestinationDenialKind {
     AllowedIps,
     DeclaredEndpoint,
     InternalAddress,
+    HostService,
 }
 
 #[derive(Debug)]
@@ -79,6 +94,10 @@ impl DestinationDenial {
         Self { kind, reason }
     }
 
+    pub(super) fn host_service(reason: impl Into<String>) -> Self {
+        Self::new(DestinationDenialKind::HostService, reason.into())
+    }
+
     fn from_check(error: DestinationCheckError, denied_kind: DestinationDenialKind) -> Self {
         match error {
             DestinationCheckError::Resolution(reason) => {
@@ -87,6 +106,23 @@ impl DestinationDenial {
             DestinationCheckError::Denied(reason) => Self::new(denied_kind, reason),
         }
     }
+}
+
+pub(super) fn build_host_service_validation_plan(
+    port: u16,
+) -> Result<DestinationValidationPlan, DestinationDenial> {
+    if port == 0 || BLOCKED_CONTROL_PLANE_PORTS.contains(&port) {
+        return Err(DestinationDenial::host_service(format!(
+            "port {port} cannot be used by an MXC host service"
+        )));
+    }
+
+    Ok(DestinationValidationPlan {
+        address_authorization: AddressAuthorization::RegisteredHostService(SocketAddrV4::new(
+            Ipv4Addr::LOCALHOST,
+            port,
+        )),
+    })
 }
 
 /// Select one current destination-validation mode without changing precedence.
@@ -168,6 +204,9 @@ pub(crate) fn filter_resolved_addresses(
         AddressAuthorization::ExactDeclaredHost => (DestinationDenialKind::DeclaredEndpoint, true),
         AddressAuthorization::DefaultPublicOnly => (DestinationDenialKind::InternalAddress, false),
         AddressAuthorization::PinnedResolved(_) => (DestinationDenialKind::AllowedIps, false),
+        AddressAuthorization::RegisteredHostService(_) => {
+            (DestinationDenialKind::HostService, true)
+        }
     };
 
     if control_plane_blocked && BLOCKED_CONTROL_PLANE_PORTS.contains(&port) {
@@ -244,6 +283,9 @@ pub(crate) fn filter_resolved_addresses(
                 } else {
                     None
                 }
+            }
+            AddressAuthorization::RegisteredHostService(_) => {
+                Some("registered MXC host services require the explicit proxy".to_string())
             }
             AddressAuthorization::PinnedResolved(pinned) if !pinned.contains(&ip) => Some(format!(
                 "{host} resolves to unpinned address {ip}, connection rejected"
@@ -346,6 +388,14 @@ pub(crate) async fn validate_destination(
                 ));
             }
             vec![SocketAddr::new(*ip, port)]
+        }
+        AddressAuthorization::RegisteredHostService(addr) => {
+            if addr.port() != port {
+                return Err(DestinationDenial::host_service(
+                    "registered MXC host service port does not match",
+                ));
+            }
+            vec![SocketAddr::V4(*addr)]
         }
         AddressAuthorization::ExplicitAllowedIps(networks) => {
             resolve_and_check_allowed_ips(host, port, networks, sandbox_entrypoint_pid)

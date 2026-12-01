@@ -27,7 +27,7 @@ use openshell_ocsf::{
 use openshell_core::activity::ActivitySender;
 use openshell_core::denial::DenialEvent;
 use openshell_core::proposals::AgentProposals;
-use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::mpsc::{Receiver, UnboundedSender};
 
 use crate::identity::BinaryIdentityCache;
 use crate::l7::tls::{
@@ -47,7 +47,13 @@ pub struct ProxyListenerConfig {
     pub bind_addr: SocketAddr,
     pub authorization: Arc<str>,
     pub identity_resolver: Arc<crate::identity_source::ProxyIdentityResolver>,
+    /// Already-accepted sockets from a supervisor-owned, shared listener.
+    pub streams: Option<SharedProxyStreams>,
+    /// MXC host services registered by the gateway operator for proxy-only mode.
+    pub host_services: std::collections::BTreeMap<String, u16>,
 }
+
+pub type SharedProxyStreams = Arc<tokio::sync::Mutex<Receiver<tokio::net::TcpStream>>>;
 
 impl std::fmt::Debug for ProxyListenerConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -55,6 +61,7 @@ impl std::fmt::Debug for ProxyListenerConfig {
             .field("bind_addr", &self.bind_addr)
             .field("authorization", &"<redacted>")
             .field("identity_resolver", &"<per-connection>")
+            .field("shared_listener", &self.streams.is_some())
             .finish()
     }
 }
@@ -516,12 +523,7 @@ pub async fn run_networking(
             mediated_policy_dns
                 .as_ref()
                 .map(|runtime| runtime.store.clone()),
-            proxy_listener
-                .as_ref()
-                .map(|proxy| proxy.identity_resolver.clone()),
-            proxy_listener
-                .as_ref()
-                .map(|proxy| proxy.authorization.clone()),
+            proxy_listener,
         )
         .await?;
         Some(proxy_handle)

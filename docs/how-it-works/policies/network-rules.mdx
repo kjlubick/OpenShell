@@ -374,9 +374,10 @@ reach the private addresses that its hostname resolves to, unless the endpoint
 comes from an approved [policy advisor](/how-it-works/policies/advisor)
 proposal. Network policy never authorizes an outbound endpoint whose destination
 is loopback, link-local, or unspecified, including the cloud metadata address
-`169.254.169.254`. This restriction does not apply to sandbox-local loopback
-connections: a workload can reach a service listening on `127.0.0.1` in the
-same sandbox.
+`169.254.169.254`. The sandbox runtime controls direct connections to
+`127.0.0.1` inside a sandbox. On Windows MXC, proxy-only networking can
+block connections between processes in the same sandbox. See the
+[Windows runtime limits](https://github.com/NVIDIA/OpenShell/blob/windows/WINDOWS.md#runtime-and-current-limits).
 
 Use `allowed_ips` to limit the addresses an endpoint can reach, or to let a
 wildcard host such as `*.internal.example` reach private addresses. This rule

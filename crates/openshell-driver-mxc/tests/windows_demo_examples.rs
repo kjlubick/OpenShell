@@ -76,50 +76,35 @@ $tokens = $null; $errors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile(
     $env:OPENSHELL_MXC_RUNNER, [ref]$tokens, [ref]$errors)
 if ($errors.Count) { throw "runner parse errors: $($errors.Message -join '; ')" }
-foreach ($name in @('Quote-NativeArgument', 'Invoke-NativeCaptured', 'Wait-File', 'Write-HostServiceBatch', 'Test-HostServiceResult')) {
-    $helper = $ast.Find({ param($node)
-        $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name
-    }, $true)
-    if (!$helper) { throw "missing $name" }
-    Invoke-Expression $helper.Extent.Text
-}
-$work = Join-Path $env:OPENSHELL_MXC_SCORE_ROOT 'work with spaces'
-New-Item -ItemType Directory $work | Out-Null
+$helper = $ast.Find({ param($node)
+    $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+    $node.Name -eq 'Test-HostServiceResult'
+}, $true)
+if (!$helper) { throw 'missing Test-HostServiceResult' }
+Invoke-Expression $helper.Extent.Text
 $requestLog = Join-Path $env:OPENSHELL_MXC_SCORE_ROOT 'host.requests'
 $nonce = 'unique-host-service-response'
-$batch = Join-Path $work 'host-service.cmd'
-Write-HostServiceBatch $batch 'C:/Windows/System32/curl.exe' 'http://127.0.0.1:49152' $work $nonce
-$recordLine = @(Get-Content -LiteralPath $batch | Where-Object { $_.StartsWith('echo %errorlevel%') })[0]
-foreach ($code in @(0, 22)) {
-    $probeBatch = Join-Path $work 'record-exit.cmd'
-    Set-Content -LiteralPath $probeBatch -Encoding ASCII -Value ("@echo off`r`ncmd.exe /d /c exit $code`r`n$recordLine`r`nexit /b 0")
-    $result = Invoke-NativeCaptured 'cmd.exe' @('/d', '/c', $probeBatch) 10
-    if ($result.ExitCode -ne 0) { throw "batch exit probe failed: $($result.Output -join '; ')" }
-    $recorded = Get-Content -LiteralPath (Join-Path $work 'host-service.one.exit') -Raw
-    if (!$recorded -or $recorded.Trim() -ne "$code") { throw "generated batch failed to record curl exit $code" }
+$allowed = @{ ExitCode = 0; Stdout = "${nonce}:/health" + "`nOPEN_SHELL_HTTP 200"; Output = @() }
+$denied = @{ ExitCode = 22; Stdout = '{"error":"policy_denied"}' + "`nOPEN_SHELL_HTTP 403"; Output = @() }
+$healthyLog = "/health`n/health`n"
+[IO.File]::WriteAllText($requestLog, $healthyLog)
+if ((Test-HostServiceResult $allowed $denied $nonce $requestLog) -notmatch 'through proxy') {
+    throw 'valid host-service run must pass'
 }
-function Reset-Proofs {
-    foreach ($name in @('one', 'two')) {
-        [IO.File]::WriteAllText((Join-Path $work "host-service.$name.body"), "${nonce}:/$name")
-        [IO.File]::WriteAllText((Join-Path $work "host-service.$name.exit"), '0')
-    }
-    [IO.File]::WriteAllText((Join-Path $work 'host-service.done'), $nonce)
-    [IO.File]::WriteAllText($requestLog, "/health`n/one`n/two`n")
-}
-Reset-Proofs
-if ((Test-HostServiceResult $work $nonce $requestLog) -notmatch '127.0.0.1') { throw 'valid host-service run must pass' }
-foreach ($case in @('transport', 'unexpected-request', 'wrong-response', 'wrong-workload')) {
-    Reset-Proofs
+foreach ($case in @('transport', 'unexpected-request', 'wrong-response', 'wrong-denial')) {
+    $allowResult = $allowed.Clone()
+    $denyResult = $denied.Clone()
+    [IO.File]::WriteAllText($requestLog, $healthyLog)
     switch ($case) {
-        'transport' {
-            [IO.File]::WriteAllText((Join-Path $work 'host-service.one.exit'), '7')
+        'transport' { $denyResult.ExitCode = 7 }
+        'unexpected-request' { [IO.File]::AppendAllText($requestLog, "/unlisted`n") }
+        'wrong-response' { $allowResult.Stdout = "other service`nOPEN_SHELL_HTTP 200" }
+        'wrong-denial' {
+            $denyResult.Stdout = '{"error":"unrelated_http_denial"}' + "`nOPEN_SHELL_HTTP 403"
         }
-        'unexpected-request' { [IO.File]::AppendAllText($requestLog, "/unexpected`n") }
-        'wrong-response' { [IO.File]::WriteAllText((Join-Path $work 'host-service.one.body'), 'unrelated service') }
-        'wrong-workload' { [IO.File]::WriteAllText((Join-Path $work 'host-service.done'), 'stale-run') }
     }
     $rejected = $false
-    try { Test-HostServiceResult $work $nonce $requestLog | Out-Null } catch { $rejected = $true }
+    try { Test-HostServiceResult $allowResult $denyResult $nonce $requestLog | Out-Null } catch { $rejected = $true }
     if (!$rejected) { throw "invalid run $case must fail" }
 }
 "#;
