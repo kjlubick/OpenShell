@@ -30,6 +30,5 @@ backend = "process_container"
 # pc_least_privilege = false
 # process_container only: AppContainer capabilities to grant.
 # pc_capabilities = []
-
 # Enable --debug on wxc-exec invocations.
 debug = false

@@ -228,13 +228,15 @@ fn all_example_policies_split_with_expected_invariants() {
         }
 
         assert_eq!(cfg["version"], "1.0.0");
-        assert_eq!(cfg["network"]["egress"]["default"], "deny");
         assert_eq!(
-            cfg["network"]["egress"]["allow"][0]["to"][0]["cidr"],
-            "127.0.0.1/32"
+            cfg["network"]["egress"],
+            serde_json::json!({ "default": "deny" })
         );
         assert_eq!(cfg["network"]["ingress"]["hostLoopback"], "allow");
-        assert!(cfg.get("runtimeConfig").is_none());
+        assert_eq!(
+            cfg["runtimeConfig"]["networkProxy"],
+            "http://127.0.0.1:18080"
+        );
         assert!(cfg["network"].get("proxy").is_none());
         assert!(
             !result.loss.iter().any(|item| item.severity == "error"),
@@ -446,13 +448,15 @@ fn split_with_loopback_addr_emits_loopback_only_1_0_shape() {
     let cfg = &result.mxc_config;
 
     assert_eq!(cfg["version"], "1.0.0");
-    assert_eq!(cfg["network"]["egress"]["default"], "deny");
     assert_eq!(
-        cfg["network"]["egress"]["allow"][0]["to"][0]["cidr"],
-        "127.0.0.1/32"
+        cfg["network"]["egress"],
+        serde_json::json!({ "default": "deny" })
     );
     assert_eq!(cfg["network"]["ingress"]["hostLoopback"], "allow");
-    assert!(cfg.get("runtimeConfig").is_none());
+    assert_eq!(
+        cfg["runtimeConfig"]["networkProxy"],
+        "http://127.0.0.1:18080"
+    );
     assert!(cfg["network"].get("proxy").is_none());
     // No error losses — 127.0.0.1 is representable.
     assert!(
@@ -480,7 +484,7 @@ fn split_with_non_loopback_addr_emits_error_loss_and_no_runtime_proxy() {
     let result = split_policy(&policy, &opts).expect("split returns Some");
     let cfg = &result.mxc_config;
 
-    // A runtime proxy block is never emitted; proxy-aware clients receive
+    // An invalid redirect must not emit a runtime proxy block. Proxy clients receive
     // environment variables from the driver after this mapping step.
     assert!(
         cfg.get("runtimeConfig").is_none() || cfg["runtimeConfig"].is_null(),

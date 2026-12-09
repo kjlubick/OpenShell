@@ -8,9 +8,14 @@ filesystem_policy:
     - "C:/work/openshell-mxc-e2e"
 network_policies:
   host_service:
-    name: host-service
     endpoints:
-      - host: 127.0.0.1
+      - host: __HOST_SERVICE_ALIAS__
         port: __HOST_SERVICE_PORT__
+        protocol: rest
+        enforcement: enforce
+        rules:
+          - allow:
+              method: GET
+              path: /health
     binaries:
       - path: '__CURL_EXE__'

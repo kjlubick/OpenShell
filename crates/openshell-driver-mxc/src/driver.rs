@@ -3,7 +3,7 @@
 
 //! MXC compute backend using the RFC 0012 supervisor/sandbox architecture.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -33,7 +33,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use tracing::{info, warn};
 
 use crate::isolation::MxcBoundarySpec;
-use crate::mxc::{MxcFilesystem, MxcNetwork, MxcProcess, MxcProcessContainer, WxcExecInvoker};
+use crate::mxc::{MxcFilesystem, MxcProcess, MxcProcessContainer, WxcExecInvoker};
 use crate::policy::{EmbeddedPolicyMapper, MapCtx, MappedConfig, PolicyMapper};
 
 const DRIVER_NAME: &str = "mxc";
@@ -84,7 +84,11 @@ pub struct MxcComputeConfig {
     pub backend: MxcBackend,
     pub pc_least_privilege: bool,
     pub pc_capabilities: Vec<String>,
+    /// Accepted in existing gateway configurations. MXC always scopes egress to its proxy.
+    #[serde(skip_serializing)]
     pub pc_allow_local_network: bool,
+    /// Gateway-operator registrations for specific loopback services.
+    pub pc_host_services: BTreeMap<String, u16>,
     pub pc_minimal_env: bool,
     pub debug: bool,
     pub etw_audit: bool,
@@ -116,6 +120,7 @@ impl Default for MxcComputeConfig {
             pc_least_privilege: false,
             pc_capabilities: Vec::new(),
             pc_allow_local_network: true,
+            pc_host_services: BTreeMap::new(),
             pc_minimal_env: false,
             debug: false,
             etw_audit: false,
@@ -131,7 +136,7 @@ impl MxcComputeConfig {
             allow_driver_config: self.allow_driver_config,
             resource_admission: openshell_core::resource_admission::ResourceAdmissionConfig {
                 enabled: false,
-                required_labels: std::collections::BTreeMap::new(),
+                required_labels: BTreeMap::new(),
             },
         }
     }
@@ -146,6 +151,8 @@ impl MxcComputeConfig {
                 "[openshell.drivers.mxc] wxc_exec_path must be set to an absolute path to wxc-exec.exe",
             ));
         }
+        openshell_mxc_boundary::launch::validate_host_services(&self.pc_host_services)
+            .map_err(|error| openshell_core::Error::config(error.to_string()))?;
         Ok(())
     }
 }
@@ -787,7 +794,7 @@ async fn run_lifecycle_inner(
         context.sandbox.spec.as_ref(),
         &context.sandbox_config.command,
     );
-    let workload_binary = resolve_workload_binary(
+    resolve_workload_binary(
         main.command
             .first()
             .ok_or_else(|| "MXC workload command is empty".to_string())?,
@@ -798,10 +805,9 @@ async fn run_lifecycle_inner(
     // MXC adds the ProcessContainer grant when it applies the read-write path.
     create_restricted_state_dir(&context.boundary_state_dir, "boundary")?;
     let launch = launch_authentication(&context.sandbox).map_err(|error| error.to_string())?;
-    let (control_addr, control_reservation) = reserve_loopback_port()
-        .map_err(|error| format!("reserve MXC Sandbox Protocol port: {error}"))?;
-    let (proxy_addr, proxy_reservation) = reserve_loopback_port()
-        .map_err(|error| format!("reserve MXC supervisor proxy port: {error}"))?;
+    let (proxy_addr, proxy_reservation) =
+        reserve_loopback_port(&context.config.pc_host_services)
+            .map_err(|error| format!("reserve MXC supervisor listener port: {error}"))?;
     let mapped = context
         .policy_mapper
         .map(
@@ -853,7 +859,6 @@ async fn run_lifecycle_inner(
         auth_epoch: launch.supervisor.auth_epoch,
         gateway_id: launch.gateway_id.clone(),
         verification_keys,
-        control_addr,
         supervisor_tls: SandboxTlsClientConfig {
             server_name: tls.server_name,
             trust_anchor_pem: tls.trust_anchor_pem,
@@ -864,8 +869,8 @@ async fn run_lifecycle_inner(
         },
         proxy_addr,
         proxy_authorization: authorization,
+        host_services: context.config.pc_host_services.clone(),
         proxy_url,
-        workload_binary,
         child_env: sandbox_environment(&context.sandbox),
     }
     .provision()
@@ -893,11 +898,6 @@ async fn run_lifecycle_inner(
             .map_err(|error| format!("encode MXC launch data: {error}"))?,
     )
     .map_err(|error| format!("write MXC runtime descriptor: {error}"))?;
-    // The supervisor owns the proxy listener. Release only that reservation
-    // before spawning it; keep the Sandbox Protocol port reserved until the
-    // ProcessContainer launch so unrelated local processes cannot squat it
-    // during the more expensive host-side setup.
-    drop(proxy_reservation);
     // One kill-on-close job per generation owns the supervisor and the whole
     // boundary tree. Every early return below drops it, which ends whatever was
     // already started.
@@ -924,12 +924,9 @@ async fn run_lifecycle_inner(
         env: trusted_sandbox_environment(context.config.pc_minimal_env),
         timeout: 0,
     };
-    let network = MxcNetwork {
-        egress_default: "deny".to_string(),
-        proxy: Some(proxy_addr),
-        allow_local_network: context.config.pc_allow_local_network,
-    };
-    drop(control_reservation);
+    // Release the port immediately before the boundary starts. The supervisor
+    // binds the shared listener for reverse control and proxy traffic.
+    drop(proxy_reservation);
     let mut boundary = context
         .invoker
         .run_oneshot(
@@ -940,7 +937,7 @@ async fn run_lifecycle_inner(
                 capabilities: context.config.pc_capabilities.clone(),
             },
             process,
-            Some(network),
+            proxy_addr,
             mapped.ui,
             &job,
         )
@@ -1562,9 +1559,19 @@ fn trusted_sandbox_environment(minimal: bool) -> Vec<String> {
         .collect()
 }
 
-fn reserve_loopback_port() -> io::Result<(SocketAddr, std::net::TcpListener)> {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-    Ok((listener.local_addr()?, listener))
+fn reserve_loopback_port(
+    host_services: &BTreeMap<String, u16>,
+) -> io::Result<(SocketAddr, std::net::TcpListener)> {
+    let mut service_port_reservations = Vec::new();
+    loop {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let address = listener.local_addr()?;
+        if !host_services.values().any(|port| *port == address.port()) {
+            return Ok((address, listener));
+        }
+        // Hold the colliding port while the OS selects another one.
+        service_port_reservations.push(listener);
+    }
 }
 
 fn resolve_workload_binary(command: &str) -> Result<PathBuf, String> {
@@ -1982,6 +1989,17 @@ mod tests {
         assert!(config.validate_configuration().is_ok());
     }
 
+    #[test]
+    fn legacy_local_network_setting_is_accepted_with_host_services() {
+        let config = serde_json::from_value::<MxcComputeConfig>(serde_json::json!({
+            "wxc_exec_path": "C:\\mxc-kit\\bin\\wxc-exec.exe",
+            "pc_allow_local_network": true,
+            "pc_host_services": { "cache.mxc-host.invalid": 8080 },
+        }))
+        .unwrap();
+        assert!(config.validate_configuration().is_ok());
+    }
+
     fn preflight_fixture() -> (MxcComputeBackend, DriverSandbox, tempfile::TempDir) {
         use openshell_core::proto::compute::v1::{DriverSandboxSpec, DriverSandboxTemplate};
         let dir = tempfile::tempdir().expect("test directory");
@@ -2255,7 +2273,7 @@ mod tests {
                 &filesystem,
                 &MxcProcessContainer::default(),
                 &process,
-                None,
+                "127.0.0.1:3128".parse().unwrap(),
                 None,
             )
         };
@@ -2970,7 +2988,7 @@ mod tests {
 
     #[test]
     fn proxy_port_is_reserved_on_loopback() {
-        let (address, reservation) = reserve_loopback_port().unwrap();
+        let (address, reservation) = reserve_loopback_port(&BTreeMap::new()).unwrap();
         assert!(address.ip().is_loopback());
         assert_ne!(address.port(), 0);
         assert!(std::net::TcpListener::bind(address).is_err());

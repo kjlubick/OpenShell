@@ -5,12 +5,13 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
-use std::path::PathBuf;
 
 use openshell_isolation_interface::contract::{
     BackendError, OuterFenceGuarantee, OuterFenceGuarantees, ResolvedWorkloadIdentity,
 };
-use openshell_mxc_boundary::launch::{MxcBoundaryConfig, MxcLaunchDescriptor, MxcProxyConfig};
+use openshell_mxc_boundary::launch::{
+    MxcBoundaryConfig, MxcControlRoutingTag, MxcLaunchDescriptor, MxcProxyConfig,
+};
 use openshell_sandbox_backend::boundary_protocol::{
     BoundaryConfig, BoundaryListener, GatewayVerificationKey, SandboxRuntimeDescriptor,
     SandboxTlsClientConfig, SandboxTlsServerConfig, SandboxTransport,
@@ -37,13 +38,12 @@ pub struct MxcBoundarySpec {
     pub auth_epoch: openshell_core::jwt::CredentialEpoch,
     pub gateway_id: String,
     pub verification_keys: Vec<GatewayVerificationKey>,
-    pub control_addr: SocketAddr,
     pub supervisor_tls: SandboxTlsClientConfig,
     pub sandbox_tls: SandboxTlsServerConfig,
     pub proxy_addr: SocketAddr,
     pub proxy_authorization: String,
+    pub host_services: BTreeMap<String, u16>,
     pub proxy_url: String,
-    pub workload_binary: PathBuf,
     pub child_env: HashMap<String, String>,
 }
 
@@ -54,15 +54,6 @@ pub struct MxcBoundaryProvisioning {
 
 impl MxcBoundarySpec {
     pub fn provision(self) -> Result<MxcBoundaryProvisioning, BackendError> {
-        if !self.control_addr.ip().is_loopback()
-            || !self.proxy_addr.ip().is_loopback()
-            || self.control_addr.port() == 0
-            || self.proxy_addr.port() == 0
-        {
-            return Err(BackendError::Descriptor(
-                "MXC control and proxy listeners must use concrete loopback ports".to_string(),
-            ));
-        }
         let resource_digest = format!("mxc-processcontainer:{}", self.generation);
         // The common identity envelope is numeric for Unix backends. MXC binds
         // its AppContainer token through the source and resource digest while
@@ -101,11 +92,13 @@ impl MxcBoundarySpec {
         let proxy = MxcProxyConfig {
             bind_addr: self.proxy_addr,
             authorization: self.proxy_authorization,
-            workload_binary: self.workload_binary,
+            host_services: self.host_services,
         };
         proxy.validate()?;
+        let routing_tag = MxcControlRoutingTag::generate();
         Ok(MxcBoundaryProvisioning {
             boundary_config: MxcBoundaryConfig {
+                control_routing_tag: routing_tag,
                 proxy_url: self.proxy_url,
                 runtime: BoundaryConfig {
                     boundary_id: self.boundary_id.clone(),
@@ -116,7 +109,7 @@ impl MxcBoundarySpec {
                     gateway_id: self.gateway_id,
                     verification_keys: self.verification_keys,
                     listener: BoundaryListener::TlsTcp {
-                        address: self.control_addr,
+                        address: self.proxy_addr,
                         tls: self.sandbox_tls,
                     },
                     resource_claims: resource_claims.clone(),
@@ -128,17 +121,20 @@ impl MxcBoundarySpec {
             },
             runtime_descriptor: MxcLaunchDescriptor {
                 proxy,
+                control_routing_tag: routing_tag,
                 runtime: SandboxRuntimeDescriptor {
                     boundary_id: self.boundary_id,
                     generation: self.generation,
                     session_id: self.session_id,
                     workload_identity,
                     transport: SandboxTransport::Tcp {
-                        authority: self.control_addr.to_string(),
-                        addresses: vec![self.control_addr],
+                        authority: self.proxy_addr.to_string(),
+                        addresses: vec![self.proxy_addr],
                     },
                     tls: self.supervisor_tls,
-                    host_gateway_ip: Some(self.proxy_addr.ip()),
+                    // To reach a service on the Windows host, the sandbox uses
+                    // an alias the gateway operator registered with the proxy.
+                    host_gateway_ip: None,
                     resource_claims,
                     outer_fence,
                 },
@@ -151,11 +147,9 @@ fn windows_parity_outer_fence(
     generation: &str,
     evidence: &[u8],
 ) -> Result<OuterFenceGuarantees, BackendError> {
-    // TODO(mxc-network-fence): Remove this temporary Windows-branch parity stub
-    // once supervisor-only egress and live revocation are implemented. Broad
-    // 127.0.0.1 access permits bypassing the proxy through other host services;
-    // these assertions are NOT verified enforcement evidence. Keep this waiver
-    // confined to MXC rather than weakening the shared confirmation contract.
+    // TODO(mxc-network-fence): Replace this Windows parity stub with verified
+    // fence evidence, including live revocation. Keep the waiver confined to
+    // MXC rather than weakening the shared confirmation contract.
     OuterFenceGuarantees::from_enforcement_evidence(
         generation,
         [
