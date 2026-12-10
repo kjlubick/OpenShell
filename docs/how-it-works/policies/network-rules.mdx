@@ -803,6 +803,42 @@ requested hostname and port. For an SSH server you control, consider setting
 Limit a Git-only account to the commands and repositories it needs.
 See [OpenSSH server settings](https://man.openbsd.org/sshd_config#DisableForwarding).
 
+### Windows PowerShell
+
+Use `Invoke-OpenShellWebRequest` in PowerShell 7 on Windows MXC. The
+function sends requests through the authenticated proxy from the PowerShell
+process. Grant read-only access to the PowerShell installation and list the
+full path to `pwsh.exe` in the rule.
+
+```yaml
+network_policies:
+  powershell_api:
+    endpoints:
+      - host: api.example.com
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        rules:
+          - allow:
+              method: GET
+              path: /status
+    binaries:
+      - path: 'C:\Program Files\PowerShell\7\pwsh.exe'
+```
+
+Load the request function once per PowerShell session inside the sandbox.
+Inspected HTTPS requires PowerShell 7.3 or later and uses the sandbox proxy's CA.
+
+```shell
+. ([ScriptBlock]::Create($env:OPENSHELL_POWERSHELL_HTTP_SCRIPT))
+Invoke-OpenShellWebRequest -Uri 'https://api.example.com/status'
+```
+
+Pass `-UseSystemTrust` to use the Windows trust store for an HTTPS endpoint
+configured with `tls: skip`. If PowerShell fails to initialize, see
+[Windows MXC startup troubleshooting](/how-it-works/policies/manage-policies#a-windows-mxc-program-fails-to-initialize).
+See the [PowerShell allow and deny checks](https://github.com/NVIDIA/OpenShell-Windows/blob/main/crates/openshell-driver-mxc/README.md#powershell-http-and-https).
+
 ## Next Steps
 
 - Use [Manage Sandbox Policies](/how-it-works/policies/manage-policies) to
