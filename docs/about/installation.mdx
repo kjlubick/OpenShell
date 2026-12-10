@@ -59,15 +59,15 @@ The local gateway auto-detects an available runtime. To pin one, set `compute_dr
 
 ## Windows
 
-Build native Windows x64 or ARM64 binaries from the
-[`windows` branch](https://github.com/ai-openshell/openshell/tree/windows).
-Follow the [Windows build and runtime guide](https://github.com/ai-openshell/openshell/blob/windows/WINDOWS.md)
+Build native Windows x64 or ARM64 binaries from
+[OpenShell-Windows](https://github.com/NVIDIA/OpenShell-Windows). Follow the
+[Windows build and runtime guide](https://github.com/NVIDIA/OpenShell-Windows/blob/main/WINDOWS.md)
 for MSVC prerequisites, MXC host probing, and gateway setup. Select
 `compute_driver = "mxc"` in the gateway TOML file.
 
 Native Windows uses Microsoft MXC ProcessContainer isolation. It is under
 development and is not production-qualified; see the
-[current runtime limitations](https://github.com/ai-openshell/openshell/blob/windows/WINDOWS.md#runtime-and-current-limits).
+[current runtime limitations](https://github.com/NVIDIA/OpenShell-Windows/blob/main/WINDOWS.md#runtime-and-current-limits).
 The installer and release channels above do not supply native Windows binaries.
 Running Linux OpenShell inside WSL 2 is a separate, experimental option.
 

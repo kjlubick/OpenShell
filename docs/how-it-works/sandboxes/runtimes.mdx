@@ -21,7 +21,18 @@ the sandbox record and driver-supported persistent storage.
 | [Podman](#podman-driver) | `podman` | Rootless Linux workstations without a Docker daemon. |
 | [MicroVM](#microvm-driver) | `vm` | Workloads need a VM boundary instead of a container boundary. |
 | [Kubernetes](#kubernetes-driver) | `kubernetes` | Shared clusters, remote compute, and GPU scheduling. |
-| [Windows MXC](https://github.com/ai-openshell/openshell/blob/windows/WINDOWS.md) | `mxc` | Native Windows workloads on x64 or ARM64. |
+| [Windows MXC](#windows-mxc) | `mxc` | Native Windows workloads on x64 or ARM64. |
+
+## Windows MXC
+
+Windows MXC routes outbound connections through the supervisor proxy. To use a
+service on the Windows host, [register it and grant access in policy](/how-it-works/gateways/configuration#windows-mxc-proxy-only-networking).
+Direct localhost connections between processes inside one sandbox can fail under
+proxy-only networking. See the [Windows runtime limits](https://github.com/NVIDIA/OpenShell-Windows/blob/main/WINDOWS.md#runtime-and-current-limits).
+
+For command workloads, specify the workload command when you create the sandbox
+with `--detach`. See the
+[native Windows guide](https://github.com/NVIDIA/OpenShell-Windows/blob/main/WINDOWS.md) for launch and restart behavior.
 
 ## Select a Compute Driver
 

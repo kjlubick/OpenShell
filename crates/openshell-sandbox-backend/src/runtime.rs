@@ -50,6 +50,10 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const ATTACH_REQUEST_TIMEOUT: Duration = Duration::from_mins(5);
 /// How long to wait for a replacement boundary connection after first contact.
 const CONNECT_RETRY_TIMEOUT: Duration = Duration::from_secs(30);
+/// Pause between failed attempts to establish the boundary control channel.
+const CONNECT_RETRY_DELAY: Duration = Duration::from_millis(25);
+/// Leave time for another reverse connection if TLS negotiation stalls.
+const REVERSE_TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Bounds the liveness check that decides whether a stream failure lost the
 /// whole connection.
 const CONNECTION_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -237,15 +241,28 @@ impl BoundaryTransport {
                     })?;
                 }
             };
-            let deadline = tokio::time::Instant::now() + connect_timeout;
-            loop {
-                attempts.count += 1;
-                match connect_boundary_using_connector(descriptor, connector).await {
-                    Ok(stream) => return Ok(stream),
-                    Err(error) if tokio::time::Instant::now() >= deadline => return Err(error),
-                    Err(_) => tokio::time::sleep(Duration::from_millis(25)).await,
+            let mut last_error = None;
+            let retry = async {
+                loop {
+                    attempts.count += 1;
+                    match connect_boundary_using_connector(descriptor, connector).await {
+                        Ok(stream) => return stream,
+                        Err(error) => last_error = Some(error),
+                    }
+                    tokio::time::sleep(CONNECT_RETRY_DELAY).await;
                 }
-            }
+            };
+            tokio::time::timeout(connect_timeout, retry)
+                .await
+                .map_err(|_| {
+                    let timeout = "boundary connection timed out";
+                    BackendError::Unavailable(match last_error {
+                        Some(error) => {
+                            format!("{timeout} (last completed attempt failed with {error})")
+                        }
+                        None => timeout.to_owned(),
+                    })
+                })
         }
         .await;
         attempts.span.record(
@@ -2658,12 +2675,17 @@ impl BoundaryClient {
                         .connect(&runtime_descriptor, connect_timeout)
                         .await
                         .map(|inner| TokioIo::new(AbortableTransport { inner, abort }))
-                        .map_err(|error| std::io::Error::other(error.to_string()))
+                        .map_err(std::io::Error::other)
                 }
             }))
             .await
             .map_err(|error| {
-                BackendError::Unavailable(format!("start boundary gRPC channel: {error}"))
+                // Tonic's top-level transport error omits the connector's diagnostic.
+                let mut cause: &dyn std::error::Error = &error;
+                while let Some(source) = cause.source() {
+                    cause = source;
+                }
+                BackendError::Unavailable(format!("start boundary gRPC channel: {cause}"))
             })?;
         let opening = tokio::time::timeout(
             REQUEST_TIMEOUT,
@@ -2892,7 +2914,14 @@ async fn connect_boundary_using_connector(
             }
         }
     };
-    authenticate_boundary_stream(&runtime_descriptor.tls, stream).await
+    let handshake = authenticate_boundary_stream(&runtime_descriptor.tls, stream);
+    if connector.is_some() {
+        tokio::time::timeout(REVERSE_TLS_HANDSHAKE_TIMEOUT, handshake)
+            .await
+            .map_err(|_| BackendError::Unavailable("boundary TLS handshake timed out".into()))?
+    } else {
+        handshake.await
+    }
 }
 
 /// The only Sandbox Protocol client handshake: verify the generation-pinned
@@ -5141,6 +5170,100 @@ mod tests {
                 .map_err(|error| BackendError::Unavailable(error.to_string()))?;
             Ok(Box::new(stream))
         }
+    }
+
+    #[derive(Debug)]
+    struct InMemoryTestConnector(
+        tokio::sync::Mutex<
+            tokio::sync::mpsc::Receiver<Result<tokio::io::DuplexStream, BackendError>>,
+        >,
+    );
+
+    #[async_trait]
+    impl BoundaryTransportConnector for InMemoryTestConnector {
+        async fn connect(
+            &self,
+            _: &SandboxRuntimeDescriptor,
+        ) -> Result<BoundaryDuplexStream, BackendError> {
+            match self.0.lock().await.recv().await {
+                Some(Ok(stream)) => Ok(Box::new(stream)),
+                Some(Err(error)) => Err(error),
+                None => Err(BackendError::Unavailable(
+                    "in-memory test connector closed".into(),
+                )),
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn boundary_connect_retries_after_stalled_tls_handshake() {
+        let certificate = test_certificate();
+        let descriptor =
+            tls_runtime_descriptor("127.0.0.1:5500".parse().unwrap(), certificate.client_tls);
+        // Hold the first peer open without starting TLS.
+        let (stalled_client, _stalled_peer) = tokio::io::duplex(8192);
+        let (client, peer) = tokio::io::duplex(8192);
+        let (sender, receiver) = tokio::sync::mpsc::channel(2);
+        sender.try_send(Ok(stalled_client)).unwrap();
+        sender.try_send(Ok(client)).unwrap();
+        let transport = BoundaryTransport::connector(Arc::new(InMemoryTestConnector(
+            tokio::sync::Mutex::new(receiver),
+        )));
+        let server = tokio::spawn(async move {
+            tokio_rustls::TlsAcceptor::from(certificate.server_config)
+                .accept(peer)
+                .await
+                .expect("second peer should finish the TLS handshake");
+        });
+
+        let started = tokio::time::Instant::now();
+        let _stream = tokio::time::timeout(
+            CONNECT_RETRY_TIMEOUT + Duration::from_secs(1),
+            transport.connect(&descriptor, CONNECT_RETRY_TIMEOUT),
+        )
+        .await
+        .expect("connection retry must be bounded")
+        .expect("second TLS peer should connect after the first handshake times out");
+        let elapsed = started.elapsed();
+        assert!(elapsed >= REVERSE_TLS_HANDSHAKE_TIMEOUT);
+        assert!(elapsed < CONNECT_RETRY_TIMEOUT);
+        server.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn boundary_connect_times_out_a_pending_transport_attempt() {
+        const FIRST_FAILURE: &str = "initial listener bind failed";
+        let descriptor = tls_runtime_descriptor(
+            "127.0.0.1:5500".parse().unwrap(),
+            test_certificate().client_tls,
+        );
+        let (sender, receiver) = tokio::sync::mpsc::channel(1);
+        // Leave the sender open so the second attempt waits for a new stream.
+        sender
+            .try_send(Err(BackendError::Unavailable(FIRST_FAILURE.into())))
+            .unwrap();
+        let mut client = BoundaryClient::new(descriptor, test_bearer(&"a".repeat(32)));
+        client.transport = BoundaryTransport::connector(Arc::new(InMemoryTestConnector(
+            tokio::sync::Mutex::new(receiver),
+        )));
+        let credential = BoundaryCredential::capture(&client.sandbox_bearer).unwrap();
+
+        let started = tokio::time::Instant::now();
+        let result = tokio::time::timeout(
+            CONNECT_RETRY_TIMEOUT + Duration::from_secs(1),
+            client.build_grpc_channel(&credential, CONNECT_RETRY_TIMEOUT),
+        )
+        .await
+        .expect("retry deadline must bound the pending transport attempt");
+        let Err(BackendError::Unavailable(message)) = result else {
+            panic!("expected a boundary connection timeout");
+        };
+        assert!(
+            message.contains("boundary connection timed out (last completed attempt"),
+            "{message}"
+        );
+        assert!(message.contains(FIRST_FAILURE), "{message}");
+        assert!(started.elapsed() >= CONNECT_RETRY_TIMEOUT);
     }
 
     #[tokio::test]

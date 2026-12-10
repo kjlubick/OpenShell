@@ -18,12 +18,23 @@
 //! 0012 co-located source invokes this resolver before returning each accepted
 //! connection, so mediation consumes the bound identity result.
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU32;
 
 #[cfg(target_os = "linux")]
 use openshell_binary_identity::ProcfsIdentityResolver as SharedProcfsIdentityResolver;
 use openshell_isolation_interface::contract::{BinaryIdentity, ResolveError};
+
+/// Identifies the executable that owns the client socket of an accepted TCP
+/// connection. The proxy uses that identity to check network policy.
+pub trait ProxyIdentityResolver: Send + Sync {
+    fn resolve(
+        &self,
+        workload: SocketAddr,
+        proxy: SocketAddr,
+    ) -> Result<BinaryIdentity, ResolveError>;
+}
 
 /// In-pod binary-identity resolver: reads and hashes the executable resolved
 /// for an accepted connection from procfs. Resolution fails closed; it never
@@ -39,8 +50,8 @@ impl ProcfsIdentityResolver {
     /// Resolve the executable identity behind an accepted workload connection.
     pub fn resolve_connection(
         &self,
-        workload_addr: std::net::SocketAddr,
-        proxy_addr: std::net::SocketAddr,
+        workload_addr: SocketAddr,
+        proxy_addr: SocketAddr,
     ) -> Result<BinaryIdentity, ResolveError> {
         // procfs resolution is Linux-only; on other targets the supervisor has
         // no procfs to read, so resolution fails closed.
@@ -62,8 +73,8 @@ impl ProcfsIdentityResolver {
 impl ProcfsIdentityResolver {
     fn resolve_via_procfs(
         &self,
-        workload_addr: std::net::SocketAddr,
-        proxy_addr: std::net::SocketAddr,
+        workload_addr: SocketAddr,
+        proxy_addr: SocketAddr,
     ) -> Result<BinaryIdentity, ResolveError> {
         use std::sync::atomic::Ordering;
 

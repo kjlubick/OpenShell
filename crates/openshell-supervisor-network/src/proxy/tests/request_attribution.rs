@@ -88,6 +88,7 @@ async fn forward_decision(method: &str, path: &str) -> serde_json::Value {
         None,
         None,
         None,
+        None,
     ));
     let _ = tokio::time::timeout(std::time::Duration::from_millis(500), decision)
         .with_subscriber(capture.subscriber())

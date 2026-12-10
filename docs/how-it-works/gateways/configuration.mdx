@@ -1976,9 +1976,8 @@ sandbox and 64 per gateway, including when token caching is disabled.
 
 ### MXC
 
-The MXC driver runs native Windows workloads through `wxc-exec`. Use this
-configuration with a build from the
-[`windows` branch](https://github.com/ai-openshell/openshell/tree/windows). Keep
+The MXC driver runs native Windows workloads through `wxc-exec`. Use matching
+binaries from [OpenShell-Windows](https://github.com/NVIDIA/OpenShell-Windows) and keep
 `openshell-supervisor.exe` and `openshell-windows-sandbox.exe` beside the gateway.
 
 ```toml
@@ -2003,8 +2002,49 @@ etw_audit = true
 or membership in Windows Performance Log Users. See
 [Windows MXC Gateways](/observability/ocsf-events#windows-mxc-gateways) for durable audit output.
 
-Follow the [Windows configuration guide](https://github.com/ai-openshell/openshell/blob/windows/docs/how-it-works/gateways/configuration.mdx#mxc)
-for host prerequisites, TLS setup, sandbox creation, and runtime limitations.
+See the [Windows driver guide](https://github.com/NVIDIA/OpenShell-Windows/blob/main/crates/openshell-driver-mxc/README.md) for host prerequisites, TLS setup,
+sandbox creation, and runtime limits.
+
+#### Windows MXC Proxy-Only Networking
+
+Windows MXC requires the OpenShell proxy for outbound connections. Remove
+`pc_allow_local_network` from new configurations. The gateway accepts the
+legacy setting and ignores its value.
+
+To reach a service listening on the Windows host's `127.0.0.1`, register a
+service alias and port at gateway startup.
+
+```toml
+[openshell.drivers.mxc.pc_host_services]
+"build-cache.mxc-host.invalid" = 8080
+```
+
+Use one lowercase DNS label followed by `.mxc-host.invalid`. Run the service
+on the registered port and protect it with its own access controls. The sandbox
+policy must name the exact alias, port, and executable. Omit `allowed_ips`
+because the registration fixes the address to `127.0.0.1` on that port.
+
+```yaml
+network_policies:
+  build_cache:
+    endpoints:
+      - host: build-cache.mxc-host.invalid
+        port: 8080
+        protocol: rest
+        enforcement: enforce
+        rules:
+          - allow:
+              method: GET
+              path: /health
+    binaries:
+      - path: 'C:\Windows\System32\curl.exe'
+```
+
+Run the authorized executable inside the sandbox.
+
+```shell
+& 'C:\Windows\System32\curl.exe' http://build-cache.mxc-host.invalid:8080/health
+```
 
 ### Docker
 

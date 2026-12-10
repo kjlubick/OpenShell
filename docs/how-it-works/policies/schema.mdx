@@ -143,16 +143,19 @@ reach the private addresses they resolve to, unless the endpoint comes from an
 approved policy advisor proposal. Wildcard and hostless endpoints can reach
 private addresses only through `allowed_ips`.
 
-Network policy never authorizes an outbound endpoint whose destination is
-loopback, link-local, or unspecified, including the cloud metadata address
-`169.254.169.254`. This does not prevent a workload from connecting to a
-sandbox-local service listening on loopback. `openshell policy update` rejects
-an `allowed_ips` entry that overlaps the blocked ranges, and in a complete
-policy such an entry blocks every connection to the endpoint. OpenShell also
-blocks the Kubernetes and etcd control-plane ports 2379, 2380, 6443, 10250,
-and 10255 on endpoints that use an exact hostname, an IP address, or
-`allowed_ips`. A rule for `host.openshell.internal` can still reach services on
-the gateway host.
+OpenShell blocks ordinary outbound endpoints on loopback, link-local, or
+unspecified addresses, including the cloud metadata address `169.254.169.254`.
+The sandbox runtime controls direct loopback connections within a sandbox.
+`openshell policy update` rejects an `allowed_ips` entry that overlaps the
+blocked ranges. In a complete policy, such an entry blocks every connection
+to the endpoint. OpenShell also blocks the Kubernetes and etcd control-plane
+ports 2379, 2380, 6443, 10250, and 10255 on endpoints that use an exact
+hostname, an IP address, or `allowed_ips`.
+
+On runtimes that support it, a rule for `host.openshell.internal` can reach
+services on the gateway host. On Windows MXC, use an exact executable, host,
+and port rule for a [registered service alias](/how-it-works/gateways/configuration#windows-mxc-proxy-only-networking).
+Omit `allowed_ips` for these aliases.
 
 #### Inspection Fields
 

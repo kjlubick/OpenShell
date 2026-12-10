@@ -21,6 +21,16 @@ use tokio::net::TcpStream;
 
 pub mod nat64;
 
+/// These ports can let workloads manage a cluster or read its configuration.
+/// Block them even when policy grants access to a private or registered host service.
+pub const BLOCKED_CONTROL_PLANE_PORTS: &[u16] = &[
+    2379,  // etcd client
+    2380,  // etcd peer
+    6443,  // Kubernetes API server
+    10250, // kubelet API
+    10255, // kubelet read-only
+];
+
 /// Parse a policy IP literal or CIDR with consistent whitespace handling.
 /// Bare addresses become /32 or /128 networks.
 pub fn parse_ip_net(entry: &str) -> Result<IpNet, ipnet::AddrParseError> {

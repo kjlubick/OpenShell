@@ -15,6 +15,7 @@ mod trace_tests;
 use openshell_sandbox_backend::test_support as rpc_test;
 
 use crate::identity::{BinaryIdentityCache, SuppliedIdentityError};
+use crate::identity_source::ProxyIdentityResolver;
 use crate::l7::correlation::{HttpOutcome, RequestStage};
 use crate::l7::credential_preparation::{CredentialPreparation, CredentialStage};
 use crate::l7::tls::ProxyTlsState;
@@ -29,6 +30,7 @@ use crate::policy_dns::{
 use crate::policy_engine::PolicyEngine;
 use crate::policy_local::{POLICY_LOCAL_HOST, PolicyLocalContext};
 use crate::policy_types::{NetworkAction, PolicyGenerationGuard};
+use crate::run::ProxyListenerConfig;
 use crate::telemetry::egress_emit;
 use crate::upstream_proxy::{self, UpstreamProxyConfig};
 use futures::{FutureExt as _, StreamExt as _, stream::FuturesUnordered};
@@ -40,8 +42,8 @@ use openshell_core::endpoint_status::{
     EndpointObservationContext, EndpointObservationSender, EndpointResult,
 };
 use openshell_core::net::{
-    connect_tcp_nodelay_best_effort, is_always_blocked_ip, is_internal_ip, is_link_local_ip,
-    set_tcp_nodelay_best_effort,
+    BLOCKED_CONTROL_PLANE_PORTS, connect_tcp_nodelay_best_effort, is_always_blocked_ip,
+    is_internal_ip, is_link_local_ip, set_tcp_nodelay_best_effort,
 };
 use openshell_core::policy::ProxyPolicy;
 use openshell_core::provider_credentials::ProviderCredentialState;
@@ -58,8 +60,9 @@ use openshell_ocsf::{
     Url as OcsfUrl,
 };
 use openshell_sandbox_backend::NetworkMediationSource;
+use std::collections::BTreeMap;
 use std::future::Future;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, SocketAddr, SocketAddrV4};
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -68,9 +71,7 @@ use tokio::io::{
     AsyncBufReadExt, AsyncRead as TokioAsyncRead, AsyncReadExt, AsyncWrite as TokioAsyncWrite,
     AsyncWriteExt,
 };
-use tokio::net::TcpListener;
-#[cfg(any(target_os = "linux", test))]
-use tokio::net::TcpStream;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tracing::{Instrument as _, debug, warn};
@@ -302,6 +303,31 @@ pub struct ProxyHandle {
     exited_rx: Option<tokio::sync::oneshot::Receiver<()>>,
 }
 
+struct AuthenticatedProxyConfig {
+    authorization: String,
+    host_services: BTreeMap<String, u16>,
+}
+
+fn accepted_tcp_stream(
+    stream: TcpStream,
+    socket_owner: Option<&dyn ProxyIdentityResolver>,
+    trusted_identity: Option<ContractBinaryIdentity>,
+) -> AcceptedProxyConnection {
+    set_tcp_nodelay_best_effort(&stream);
+    let socket_addrs = stream.peer_addr().ok().zip(stream.local_addr().ok());
+    let identity = match socket_owner {
+        Some(resolver) => Some(
+            socket_addrs
+                .ok_or_else(|| {
+                    ResolveError::Failed("direct proxy TCP endpoints unavailable".into())
+                })
+                .and_then(|(workload, proxy)| resolver.resolve(workload, proxy)),
+        ),
+        None => trusted_identity.map(Ok),
+    };
+    (Box::new(stream), identity, socket_addrs, None)
+}
+
 impl ProxyHandle {
     /// Start the proxy with OPA engine for policy evaluation.
     ///
@@ -326,35 +352,54 @@ impl ProxyHandle {
         network_mediation_source: Option<Arc<NetworkMediationSource>>,
         policy_dns: Option<Arc<PolicyDnsService>>,
         direct_listener_identity: Option<ContractBinaryIdentity>,
-        required_proxy_authorization: Option<Arc<str>>,
+        shared_listener: Option<ProxyListenerConfig>,
         reserved_destination: Option<ReservedDestination>,
     ) -> Result<Self> {
         crate::l7::correlation::init_request_correlation()?;
 
-        // Use override bind_addr, fall back to policy http_addr, then default
-        // to loopback:3128.  The default allows the proxy to function when no
-        // network namespace is available (e.g. missing CAP_NET_ADMIN) and the
-        // policy doesn't specify an explicit address.
+        // A shared listener supplies its bound address. Independent listeners
+        // use the network namespace override, policy address, or default.
         let default_addr: SocketAddr = ([127, 0, 0, 1], 3128).into();
-        let http_addr = bind_addr.or(policy.http_addr).unwrap_or(default_addr);
+        let http_addr = shared_listener
+            .as_ref()
+            .map(|config| config.bind_addr)
+            .or(bind_addr)
+            .or(policy.http_addr)
+            .unwrap_or(default_addr);
 
-        // Only enforce loopback restriction when not using network namespace override
-        if bind_addr.is_none() && !http_addr.ip().is_loopback() {
+        // Only the network namespace bind override can select a non-loopback address.
+        if (shared_listener.is_some() || bind_addr.is_none()) && !http_addr.ip().is_loopback() {
             return Err(miette::miette!(
                 "Proxy http_addr must be loopback-only: {http_addr}"
             ));
         }
 
         let source_backed = network_mediation_source.is_some();
-        if source_backed && required_proxy_authorization.is_some() {
+        if source_backed && shared_listener.is_some() {
             return Err(miette::miette!(
-                "proxy authorization cannot be required for a network mediation source"
+                "a shared proxy listener cannot be used with a network mediation source"
             ));
         }
-        let listener = if source_backed {
+        let listener = if source_backed || shared_listener.is_some() {
             None
         } else {
             Some(TcpListener::bind(http_addr).await.into_diagnostic()?)
+        };
+        let (mut shared_accepts, authenticated_proxy) = if let Some(config) = shared_listener {
+            if !config.host_services.is_empty() && !network_engine.binary_identity_required() {
+                return Err(miette::miette!(
+                    "registered host services require executable identity"
+                ));
+            }
+            (
+                Some((config.streams, config.identity_resolver)),
+                Some(Arc::new(AuthenticatedProxyConfig {
+                    authorization: config.authorization,
+                    host_services: config.host_services,
+                })),
+            )
+        } else {
+            (None, None)
         };
         let local_addr = match listener.as_ref() {
             Some(listener) => listener.local_addr().into_diagnostic()?,
@@ -524,24 +569,21 @@ impl ProxyHandle {
                         }
                         Some(connection) = preauthorized_rx.recv() => Ok(connection),
                     }
+                } else if let Some((streams, resolver)) = shared_accepts.as_mut() {
+                    let Some(stream) = streams.recv().await else {
+                        debug!("shared proxy listener stopped");
+                        break;
+                    };
+                    Ok(accepted_tcp_stream(stream, Some(resolver.as_ref()), None))
                 } else {
                     let listener = listener
                         .as_ref()
-                        .expect("listener exists without a mediation source");
+                        .expect("listener exists without mediation or shared accepts");
                     listener
                         .accept()
                         .await
                         .map(|(stream, _)| {
-                            set_tcp_nodelay_best_effort(&stream);
-                            let workload_addr = stream.peer_addr().ok();
-                            let proxy_addr = stream.local_addr().ok();
-                            let stream: BoundaryDuplexStream = Box::new(stream);
-                            (
-                                stream,
-                                direct_listener_identity.clone().map(Ok),
-                                workload_addr.zip(proxy_addr),
-                                None,
-                            )
+                            accepted_tcp_stream(stream, None, direct_listener_identity.clone())
                         })
                         .map_err(ProxyAcceptError::Listener)
                 };
@@ -570,7 +612,7 @@ impl ProxyHandle {
                         let dtx = denial_tx.clone();
                         let atx = activity_tx.clone();
                         let endpoint_observations = endpoint_observation_tx.clone();
-                        let required_authorization = required_proxy_authorization.clone();
+                        let authenticated_proxy = authenticated_proxy.clone();
                         tokio::spawn(async move {
                             #[allow(clippy::large_futures)]
                             if let Err(err) = handle_mediated_connection(
@@ -593,7 +635,7 @@ impl ProxyHandle {
                                 dtx,
                                 atx,
                                 endpoint_observations,
-                                required_authorization,
+                                authenticated_proxy,
                             )
                             .await
                             {
@@ -2541,6 +2583,7 @@ fn destination_denial_detail(kind: DestinationDenialKind) -> &'static str {
         DestinationDenialKind::AllowedIps => "allowed_ips check failed",
         DestinationDenialKind::DeclaredEndpoint => "declared endpoint check failed",
         DestinationDenialKind::InternalAddress => "internal address",
+        DestinationDenialKind::HostService => "host service check failed",
         DestinationDenialKind::PolicyAddress => "destination address check failed",
     }
 }
@@ -2916,7 +2959,7 @@ async fn handle_mediated_connection(
     denial_tx: Option<mpsc::UnboundedSender<DenialEvent>>,
     activity_tx: Option<ActivitySender>,
     endpoint_observation_tx: Option<EndpointObservationSender>,
-    required_proxy_authorization: Option<Arc<str>>,
+    authenticated_proxy: Option<Arc<AuthenticatedProxyConfig>>,
 ) -> Result<()> {
     // Bind observations to the policy/provider inventory active when this
     // connection was accepted, even if configuration changes while it runs.
@@ -3024,8 +3067,8 @@ async fn handle_mediated_connection(
         respond(&mut client, b"HTTP/1.1 400 Bad Request\r\n\r\n").await?;
         return Ok(());
     }
-    if let Some(expected) = required_proxy_authorization.as_deref()
-        && !has_valid_proxy_authorization(request, expected)
+    if let Some(config) = authenticated_proxy.as_ref()
+        && !has_valid_proxy_authorization(request, &config.authorization)
     {
         warn!("Rejected host proxy request with missing or invalid per-sandbox credentials");
         respond(
@@ -3038,6 +3081,9 @@ async fn handle_mediated_connection(
         .await?;
         return Ok(());
     }
+    let host_services = authenticated_proxy
+        .as_ref()
+        .map(|config| &config.host_services);
     let mut lines = request.split("\r\n");
     let request_line = lines.next().unwrap_or("");
     let mut parts = request_line.split_whitespace();
@@ -3102,6 +3148,7 @@ async fn handle_mediated_connection(
             denial_tx.as_ref(),
             activity_tx.as_ref(),
             endpoint_observation_tx,
+            host_services,
         ))
         .await;
     }
@@ -3254,7 +3301,12 @@ async fn handle_mediated_connection(
 
     if prevalidated_connector.is_none() {
         let destination_result = async {
-            hydrate_destination_plan(&mut decision, *backend_host_gateway, *trusted_host_gateway)?;
+            hydrate_proxy_destination_plan(
+                &mut decision,
+                *backend_host_gateway,
+                *trusted_host_gateway,
+                host_services,
+            )?;
             if let Some(destination) = mapped_transparent_destination {
                 let plan = match policy_dns.as_ref() {
                     Some(service) => {
@@ -3488,8 +3540,13 @@ async fn handle_mediated_connection(
     }
 
     let dial_span = egress::dial_span(&connect_span);
+    let configured_proxy = if destination_plan.is_host_service() {
+        &None
+    } else {
+        upstream_proxy.as_ref()
+    };
     let upstream_result = tokio::select! {
-        result = dial_upstream(&upstream_proxy, &host_lc, &raw_host_lc, port, connector.addrs())
+        result = dial_upstream(configured_proxy, &host_lc, &raw_host_lc, port, connector.addrs())
             .instrument(dial_span.clone()) => Some(result),
         () = connect_generation_guard.wait_until_stale() => None,
     };
@@ -4465,6 +4522,63 @@ fn hydrate_destination_plan(
     Ok(())
 }
 
+fn hydrate_proxy_destination_plan(
+    decision: &mut EgressDecision,
+    backend_host_gateway: Option<IpAddr>,
+    trusted_host_gateway: Option<IpAddr>,
+    host_services: Option<&BTreeMap<String, u16>>,
+) -> std::result::Result<(), DestinationDenial> {
+    let host = decision.intent.destination.host.as_str();
+    let port = decision.intent.destination.port;
+    // Even an empty registry reserves these aliases on the authenticated proxy.
+    if let Some(host_services) = host_services
+        && (host == "mxc-host.invalid" || host.ends_with(".mxc-host.invalid"))
+    {
+        if decision.identity != ProcessIdentityEvidence::Available
+            || !decision.endpoint.exact_declared_host
+        {
+            return Err(DestinationDenial::host_service(
+                "host service requires an exact host and port rule for the executable",
+            ));
+        }
+        if host_services.get(host) != Some(&port) {
+            return Err(DestinationDenial::host_service(
+                "host service is not registered for the requested host and port",
+            ));
+        }
+        // This exception is defined for YAML endpoint rules. A registry entry
+        // must not supersede another policy backend's address restrictions.
+        if decision.endpoint.destination_policy.is_some() {
+            return Err(DestinationDenial::host_service(
+                "host service requires a YAML network policy rule",
+            ));
+        }
+        if !query_allowed_ips(decision).is_empty() {
+            return Err(DestinationDenial::host_service(
+                "host service does not support allowed_ips",
+            ));
+        }
+        decision.endpoint.destination = Some(build_host_service_validation_plan(port)?);
+        return Ok(());
+    }
+    hydrate_destination_plan(decision, backend_host_gateway, trusted_host_gateway)
+}
+
+fn build_host_service_validation_plan(
+    port: u16,
+) -> Result<DestinationValidationPlan, DestinationDenial> {
+    if port == 0 || BLOCKED_CONTROL_PLANE_PORTS.contains(&port) {
+        return Err(DestinationDenial::host_service(format!(
+            "port {port} cannot be used by a registered host service"
+        )));
+    }
+    Ok(DestinationValidationPlan {
+        address_authorization: destination::AddressAuthorization::RegisteredHostService(
+            SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, port),
+        ),
+    })
+}
+
 fn query_l7_route_snapshot(
     decision: &EgressDecision,
     host: &str,
@@ -5169,17 +5283,6 @@ async fn resolve_and_check_declared_endpoint(
 /// CIDRs broader than /16 (65,536+ addresses) may unintentionally expose
 /// control-plane services on the same network.
 const MIN_SAFE_PREFIX_LEN: u8 = 16;
-
-/// Ports that are always blocked in `resolve_and_check_allowed_ips`, even
-/// when the resolved IP matches an `allowed_ips` entry.  These ports belong
-/// to control-plane services that should never be reachable from a sandbox.
-const BLOCKED_CONTROL_PLANE_PORTS: &[u16] = &[
-    2379,  // etcd client
-    2380,  // etcd peer
-    6443,  // Kubernetes API server
-    10250, // kubelet API
-    10255, // kubelet read-only
-];
 
 /// Parse CIDR/IP strings into `IpNet` values, rejecting invalid entries and
 /// entries that overlap always-blocked ranges (loopback, link-local,
@@ -5911,6 +6014,7 @@ async fn handle_forward_proxy(
     denial_tx: Option<&mpsc::UnboundedSender<DenialEvent>>,
     activity_tx: Option<&ActivitySender>,
     endpoint_observation_tx: Option<EndpointObservationSender>,
+    host_services: Option<&BTreeMap<String, u16>>,
 ) -> Result<()> {
     Box::pin(crate::l7::correlation::scope_connection(
         handle_forward_proxy_inner(
@@ -5933,6 +6037,7 @@ async fn handle_forward_proxy(
             denial_tx,
             activity_tx,
             endpoint_observation_tx,
+            host_services,
         ),
     ))
     .await
@@ -5959,6 +6064,7 @@ async fn handle_forward_proxy_inner(
     denial_tx: Option<&mpsc::UnboundedSender<DenialEvent>>,
     activity_tx: Option<&ActivitySender>,
     endpoint_observation_tx: Option<EndpointObservationSender>,
+    host_services: Option<&BTreeMap<String, u16>>,
 ) -> Result<()> {
     let endpoint_observation_context = endpoint_observation_tx
         .as_ref()
@@ -6798,15 +6904,13 @@ async fn handle_forward_proxy_inner(
         forward_l7_reeval = Some((l7_config.config.clone(), request_info));
     }
 
-    // 5. DNS resolution + SSRF defence (mirrors the CONNECT path logic).
-    //    - If the host is a driver-injected host-gateway alias: bypass SSRF
-    //      tiers and validate only against the trusted gateway IP.
-    //    - If allowed_ips is set: validate resolved IPs against the allowlist
-    //      (this is the SSRF override for private IP destinations).
-    //    - If the endpoint is an exact declared hostname: allow private IPs,
-    //      but still reject always-blocked addresses and control-plane ports.
-    //    - Otherwise: reject internal IPs, allow public IPs through.
-    match hydrate_destination_plan(&mut decision, *backend_host_gateway, *trusted_host_gateway) {
+    // Apply the same address checks and host-service override as CONNECT.
+    match hydrate_proxy_destination_plan(
+        &mut decision,
+        *backend_host_gateway,
+        *trusted_host_gateway,
+        host_services,
+    ) {
         Ok(()) => {}
         Err(denial) => {
             deny_forward_destination(
@@ -8046,6 +8150,247 @@ mod tests {
     // policy declarations. Relative-path rejection remains independently tested.
     fn native_identity_engine(rego: &str, source: &str) -> Result<OpaEngine> {
         OpaEngine::from_strings(rego, &policy_with_native_executable_paths(source))
+    }
+
+    #[test]
+    fn host_service_requires_a_registered_exact_authority() {
+        const HOST: &str = "fixture.mxc-host.invalid";
+        const PORT: u16 = 8190;
+        let mut decision = EgressDecision {
+            intent: EgressIntent::connect(HOST.into(), PORT),
+            action: NetworkAction::Allow {
+                matched_policy: Some("fixture".into()),
+            },
+            policy_generation: 1,
+            engine: "opa",
+            identity: ProcessIdentityEvidence::Available,
+            endpoint: EndpointDecision {
+                exact_declared_host: true,
+                ..EndpointDecision::default()
+            },
+            binary: Some(executable_path("/usr/bin/python3")),
+            binary_pid: None,
+            ancestors: Vec::new(),
+            cmdline_paths: Vec::new(),
+            process: None,
+        };
+        let deny = |decision: &mut EgressDecision, services: &BTreeMap<String, u16>| {
+            let error = hydrate_proxy_destination_plan(decision, None, None, Some(services))
+                .expect_err("host service must fail closed without matching authority");
+            assert_eq!(error.kind, DestinationDenialKind::HostService);
+        };
+        deny(&mut decision, &BTreeMap::new());
+        deny(&mut decision, &BTreeMap::from([(HOST.into(), PORT + 1)]));
+
+        let services = BTreeMap::from([(HOST.into(), PORT)]);
+        decision.endpoint.exact_declared_host = false;
+        deny(&mut decision, &services);
+        decision.endpoint.exact_declared_host = true;
+        decision.identity =
+            ProcessIdentityEvidence::Unavailable(IdentityUnavailableReason::EndpointOnlyMode);
+        deny(&mut decision, &services);
+        decision.identity = ProcessIdentityEvidence::Available;
+        decision.intent.destination.port = 6443;
+        deny(&mut decision, &BTreeMap::from([(HOST.into(), 6443)]));
+        decision.intent.destination.port = PORT;
+
+        hydrate_proxy_destination_plan(&mut decision, None, None, Some(&services)).unwrap();
+        assert_eq!(
+            decision.endpoint.destination,
+            Some(DestinationValidationPlan {
+                address_authorization: destination::AddressAuthorization::RegisteredHostService(
+                    SocketAddrV4::new(Ipv4Addr::LOCALHOST, PORT),
+                ),
+            })
+        );
+    }
+
+    struct FixtureIdentityResolver {
+        path: std::sync::Mutex<Result<PathBuf, ResolveError>>,
+    }
+
+    impl ProxyIdentityResolver for FixtureIdentityResolver {
+        fn resolve(
+            &self,
+            _workload: SocketAddr,
+            _proxy: SocketAddr,
+        ) -> Result<ContractBinaryIdentity, ResolveError> {
+            Ok(ContractBinaryIdentity {
+                executable: ContractExecutableIdentity {
+                    path: self.path.lock().unwrap().clone()?,
+                    digest: Some("00".repeat(32).parse().unwrap()),
+                },
+                ancestors: Vec::new(),
+                cmdline_paths: Vec::new(),
+                process: None,
+            })
+        }
+    }
+
+    async fn start_shared_test_proxy(
+        engine: OpaEngine,
+        config: ProxyListenerConfig,
+    ) -> ProxyHandle {
+        let (_ready_tx, ready_rx) = tokio::sync::watch::channel(true);
+        ProxyHandle::start_with_bind_addr(
+            &ProxyPolicy { http_addr: None }, // policy bind address
+            None,                             // network namespace bind override
+            PolicyEngine::from(Arc::new(engine)),
+            Arc::new(BinaryIdentityCache::new()),
+            Arc::new(AtomicU32::new(0)),
+            None, // TLS state
+            None, // provider credentials
+            None, // policy-local context
+            None, // denial events
+            None, // activity events
+            None, // endpoint observations
+            ready_rx,
+            &upstream_proxy::UpstreamProxyArgs::default(),
+            None, // backend host gateway
+            None, // network mediation
+            None, // policy DNS
+            None, // bound listener identity
+            Some(config),
+            None, // reserved destination
+        )
+        .await
+        .expect("start proxy with a shared listener")
+    }
+
+    #[tokio::test]
+    async fn host_service_forwarding_requires_the_executable_and_http_rule() {
+        const HOST: &str = "fixture.mxc-host.invalid";
+        const AUTHORIZATION: &str = "Basic fixture";
+        // A real loopback listener stands in for the registered host service.
+        let upstream = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        // Let the denial check ask whether a connection arrived without
+        // waiting for one. An empty accept queue returns WouldBlock.
+        upstream.set_nonblocking(true).unwrap();
+        let port = upstream.local_addr().unwrap().port();
+        let engine = native_identity_engine(
+            include_str!("../data/sandbox-policy.rego"),
+            &format!(
+                r#"
+network_policies:
+  fixture:
+    name: fixture
+    endpoints:
+      - host: {HOST}
+        port: {port}
+        protocol: rest
+        enforcement: enforce
+        rules:
+          - allow: {{ method: GET, path: /allowed }}
+    binaries:
+      - path: /usr/bin/allowed
+"#
+            ),
+        )
+        .expect("load host service test policy");
+
+        let identity_resolver = Arc::new(FixtureIdentityResolver {
+            path: std::sync::Mutex::new(Err(ResolveError::NotFound)),
+        });
+        // The test accepts client sockets and hands them to the proxy as the shared listener would.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        let (streams_tx, streams_rx) = mpsc::channel(1);
+        let _proxy = start_shared_test_proxy(
+            engine,
+            ProxyListenerConfig {
+                bind_addr: proxy_addr,
+                authorization: AUTHORIZATION.to_owned(),
+                identity_resolver: identity_resolver.clone(),
+                streams: streams_rx,
+                host_services: BTreeMap::from([(HOST.to_string(), port)]),
+            },
+        )
+        .await;
+
+        let get_as = async |identity: Result<PathBuf, ResolveError>, path: &str| {
+            *identity_resolver.path.lock().unwrap() = identity;
+            let mut client = TcpStream::connect(proxy_addr).await.unwrap();
+            let (server, _) = listener.accept().await.unwrap();
+            streams_tx.send(server).await.unwrap();
+            let request = format!(
+                "GET http://{HOST}:{port}{path} HTTP/1.1\r\nHost: {HOST}:{port}\r\n\
+                 Proxy-Authorization: {AUTHORIZATION}\r\nConnection: close\r\n\r\n"
+            );
+            client.write_all(request.as_bytes()).await.unwrap();
+            read_http_headers(&mut client).await
+        };
+        let allowed_executable = executable_path("/usr/bin/allowed");
+
+        // Valid credentials and an allowed path still need a verified socket owner.
+        let unresolved = get_as(Err(ResolveError::NotFound), "/allowed").await;
+        assert!(unresolved.starts_with(b"HTTP/1.1 403"), "{unresolved:?}");
+        let accept_error = upstream
+            .accept()
+            .expect_err("a failed identity lookup must not reach the host service");
+        assert_eq!(accept_error.kind(), std::io::ErrorKind::WouldBlock);
+
+        let forbidden = get_as(Ok(allowed_executable.clone()), "/forbidden").await;
+        assert!(forbidden.starts_with(b"HTTP/1.1 403"), "{forbidden:?}");
+
+        let unauthorized = get_as(Ok(executable_path("/usr/bin/other")), "/allowed").await;
+        assert!(
+            unauthorized.starts_with(b"HTTP/1.1 403"),
+            "{unauthorized:?}"
+        );
+
+        let upstream = TcpListener::from_std(upstream).unwrap();
+        let upstream_exchange = async {
+            let (mut stream, _) = upstream.accept().await.unwrap();
+            let forwarded = read_http_headers(&mut stream).await;
+            assert!(forwarded.starts_with(b"GET /allowed HTTP/1.1\r\n"));
+            stream
+                .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+        };
+        let (allowed, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(
+                get_as(Ok(allowed_executable), "/allowed"),
+                upstream_exchange
+            )
+        })
+        .await
+        .expect("allowed request must reach the host service");
+        assert!(allowed.starts_with(b"HTTP/1.1 204"), "{allowed:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn closing_shared_listener_queue_stops_proxy_without_retrying() {
+        let engine = native_identity_engine(
+            include_str!("../data/sandbox-policy.rego"),
+            "network_policies: {}",
+        )
+        .expect("load empty test policy");
+        let (streams_tx, streams_rx) = mpsc::channel(1);
+        let mut proxy = start_shared_test_proxy(
+            engine,
+            ProxyListenerConfig {
+                bind_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                authorization: "Basic fixture".to_owned(),
+                identity_resolver: Arc::new(FixtureIdentityResolver {
+                    path: std::sync::Mutex::new(Err(ResolveError::NotFound)),
+                }),
+                streams: streams_rx,
+                host_services: BTreeMap::new(),
+            },
+        )
+        .await;
+
+        let exited = proxy.take_exit_receiver().expect("proxy exit receiver");
+        drop(streams_tx);
+        // The paused clock lets the timeout catch a retry delay without waiting in real time.
+        tokio::time::timeout(std::time::Duration::from_millis(50), &mut proxy.join)
+            .await
+            .expect("closing the shared queue should stop the proxy without retrying")
+            .expect("the proxy task should exit normally");
+        exited
+            .await
+            .expect_err("the proxy drops its exit sender on shutdown");
     }
 
     #[test]
@@ -12218,6 +12563,7 @@ network_policies:
                         engine.into(), Arc::new(BinaryIdentityCache::new()), Arc::new(AtomicU32::new(0)),
                         None, AgentProposals::default(), Arc::new(None), Arc::new(None),
                         None, None, None, None, None,
+                        None,
                     )).await;
                     drop(proxy);
                     result
@@ -12340,6 +12686,7 @@ network_policies:
                 None,
                 None,
                 Some(&activity),
+                None,
                 None,
             ))
             .await
@@ -12538,6 +12885,7 @@ network_policies:
                     None,
                     None,
                     None,
+                    None,
                 )),
             ))
             .await
@@ -12697,6 +13045,7 @@ when {{
                 None,
                 None,
                 None,
+                None,
             )),
         ))
         .await
@@ -12801,6 +13150,7 @@ network_policies:
                 AgentProposals::default(),
                 Arc::new(None),
                 Arc::new(None),
+                None,
                 None,
                 None,
                 None,
@@ -12920,6 +13270,7 @@ network_policies:
                 AgentProposals::default(),
                 Arc::new(None),
                 Arc::new(None),
+                None,
                 None,
                 None,
                 None,
@@ -13048,6 +13399,7 @@ network_policies:
                 AgentProposals::default(),
                 Arc::new(None),
                 Arc::new(None),
+                None,
                 None,
                 None,
                 None,
@@ -13191,6 +13543,7 @@ network_policies:
                 AgentProposals::default(),
                 Arc::new(None),
                 Arc::new(None),
+                None,
                 None,
                 None,
                 None,

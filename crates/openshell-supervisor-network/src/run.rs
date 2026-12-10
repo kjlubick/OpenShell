@@ -28,7 +28,7 @@ use openshell_ocsf::{
 use openshell_core::activity::ActivitySender;
 use openshell_core::denial::DenialEvent;
 use openshell_core::proposals::AgentProposals;
-use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::mpsc::{Receiver, UnboundedSender};
 
 use crate::identity::BinaryIdentityCache;
 use crate::l7::tls::{
@@ -43,13 +43,17 @@ use crate::token_grant::{GatewayTokenGrantResolver, SpiffeTokenGrantResolver};
 use openshell_core::endpoint_status::EndpointObservationSender;
 use openshell_core::grpc_client::GatewayEndpoint;
 
-/// Concrete listener options supplied by trusted supervisor composition.
+/// Shared listener options supplied by trusted supervisor composition.
 /// This is not an isolation-backend capability or a serialized launch contract.
-#[derive(Clone)]
 pub struct ProxyListenerConfig {
     pub bind_addr: SocketAddr,
-    pub authorization: Arc<str>,
-    pub binary_identity: openshell_isolation_interface::contract::BinaryIdentity,
+    pub authorization: String,
+    /// Identifies the executable that owns an accepted connection from its TCP endpoints.
+    pub identity_resolver: Arc<dyn crate::identity_source::ProxyIdentityResolver>,
+    /// Already-accepted sockets from a supervisor-owned, shared listener.
+    pub streams: Receiver<tokio::net::TcpStream>,
+    /// Service aliases registered by the gateway operator and their host loopback ports.
+    pub host_services: std::collections::BTreeMap<String, u16>,
 }
 
 impl std::fmt::Debug for ProxyListenerConfig {
@@ -57,7 +61,8 @@ impl std::fmt::Debug for ProxyListenerConfig {
         f.debug_struct("ProxyListenerConfig")
             .field("bind_addr", &self.bind_addr)
             .field("authorization", &"<redacted>")
-            .field("binary_identity", &self.binary_identity)
+            .field("identity_resolver", &"<per-connection>")
+            .field("host_service_count", &self.host_services.len())
             .finish()
     }
 }
@@ -602,15 +607,10 @@ pub async fn run_networking(
         // originating inside the namespace can reach the proxy. Otherwise the
         // proxy falls back to the policy-declared http_addr (loopback in
         // tests, etc.).
-        let bind_addr = proxy_listener
-            .as_ref()
-            .map(|proxy| proxy.bind_addr)
-            .or_else(|| {
-                proxy_bind_ip.map(|ip| {
-                    let port = proxy_policy.http_addr.map_or(3128, |addr| addr.port());
-                    SocketAddr::new(ip, port)
-                })
-            });
+        let bind_addr = proxy_bind_ip.map(|ip| {
+            let port = proxy_policy.http_addr.map_or(3128, |addr| addr.port());
+            SocketAddr::new(ip, port)
+        });
 
         let active_network_engine = network_engine.clone().ok_or_else(|| {
             miette::miette!("Proxy mode requires a network policy engine (OPA or Cedar)")
@@ -635,12 +635,8 @@ pub async fn run_networking(
             mediated_policy_dns
                 .as_ref()
                 .map(|runtime| runtime.service.clone()),
-            proxy_listener
-                .as_ref()
-                .map(|proxy| proxy.binary_identity.clone()),
-            proxy_listener
-                .as_ref()
-                .map(|proxy| proxy.authorization.clone()),
+            None, // static identity for the independently bound host proxy
+            proxy_listener,
             reserved_destination,
         )
         .await?;

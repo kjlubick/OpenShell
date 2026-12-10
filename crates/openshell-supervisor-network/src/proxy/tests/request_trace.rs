@@ -454,6 +454,7 @@ network_policies:
                     None,
                     None,
                     None,
+                    None,
                 ))
                 .await;
                 drop(proxy);
@@ -913,6 +914,7 @@ network_policies:
                 AgentProposals::default(),
                 Arc::new(None),
                 Arc::new(None),
+                None,
                 None,
                 None,
                 None,
