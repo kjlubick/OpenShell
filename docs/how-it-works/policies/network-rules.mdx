@@ -764,6 +764,45 @@ and cloud metadata addresses still apply. OpenShell recognizes `64:ff9b::/96`
 and discovers the network's prefix automatically. If your network uses a prefix
 that cannot be discovered, list it in the driver's `nat64_prefixes` setting.
 
+### Allow Outbound SSH on Windows MXC
+
+Use managed Windows OpenSSH to open the proxy connection from `ssh.exe`.
+OpenShell checks the executable, hostname, and port. The destination SSH server
+authenticates the user and controls what the user can do during the session.
+See the [managed OpenSSH guide](https://github.com/NVIDIA/OpenShell-Windows/blob/main/crates/openshell-driver-mxc/examples/managed-openssh/README.md)
+and its [Git clone example](https://github.com/NVIDIA/OpenShell-Windows/blob/main/crates/openshell-driver-mxc/examples/managed-openssh/README.md#test-git-clone-over-managed-ssh).
+
+Grant the sandbox read-only access to the managed client and use its full path
+in the policy. Set `tls: skip` so the proxy relays SSH as raw TCP when the
+server sends its greeting first.
+
+```yaml
+network_policies:
+  ssh_host:
+    endpoints:
+      - host: git.example.com
+        port: 22
+        protocol: tcp
+        tls: skip
+    binaries:
+      - path: 'C:\Tools\OpenShellSSH\ssh.exe'
+```
+
+Set `ui.allow_graphical_ui: true` when you create the sandbox. The managed
+client needs access to the Windows graphical subsystem to initialize.
+Inside the sandbox, run the client with a valid SSH identity and a trusted
+host key for the destination server.
+
+```shell
+& 'C:\Tools\OpenShellSSH\ssh.exe' -o BatchMode=yes git@git.example.com
+```
+
+If the proxy returns HTTP 403, check the executable's full path and the
+requested hostname and port. For an SSH server you control, consider setting
+`DisableForwarding yes` in `sshd_config` for the sandbox's SSH account.
+Limit a Git-only account to the commands and repositories it needs.
+See [OpenSSH server settings](https://man.openbsd.org/sshd_config#DisableForwarding).
+
 ## Next Steps
 
 - Use [Manage Sandbox Policies](/how-it-works/policies/manage-policies) to

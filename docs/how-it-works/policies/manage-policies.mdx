@@ -412,6 +412,18 @@ fix it, start the sandbox again. Admission gets a new repair window after prepar
 openshell sandbox start my-sandbox
 ```
 
+### A Windows MXC Program Fails to Initialize
+
+If a Windows MXC workload exits with `STATUS_DLL_INIT_FAILED` (`0xC0000142`),
+check whether it requires access to the Windows graphical subsystem. For
+workloads that require it, such as managed `ssh.exe`, include this setting
+when you create the sandbox.
+
+```yaml
+ui:
+  allow_graphical_ui: true
+```
+
 ## Next Steps
 
 - Use [Network Rules](/how-it-works/policies/network-rules) for example rules
