@@ -20,6 +20,7 @@ use crate::main_session::{MainOutput, MainSession};
 use libc;
 use miette::{IntoDiagnostic, Result};
 use openshell_core::VERSION;
+use openshell_isolation_interface::contract::{BoundaryExitStatus, BoundaryOutput};
 use openshell_ocsf::{
     ActionId, ActivityId, DispositionId, SeverityId, SshActivityBuilder, StatusId, ocsf_emit,
 };
@@ -1355,8 +1356,6 @@ impl SshHandler {
         handle: Handle,
         spec: openshell_isolation_interface::contract::ExecSpec,
     ) -> anyhow::Result<()> {
-        use tokio::io::AsyncReadExt;
-
         let mut exec = self
             .boundary_exec
             .exec(spec)
@@ -1398,66 +1397,18 @@ impl SshHandler {
 
         // Upload stdout carries only credit, so extraction output uses stderr.
         let stdout_extended = finisher.is_some();
-        let mut stdout = exec.stdout;
-        let stdout_handle = handle.clone();
-        let stdout_task = tokio::spawn(async move {
-            let mut buffer = [0_u8; 4096];
-            loop {
-                match stdout.read(&mut buffer).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(size) => {
-                        let data = buffer[..size].to_vec();
-                        let _ = if stdout_extended {
-                            stdout_handle.extended_data(channel, 1, data).await
-                        } else {
-                            stdout_handle.data(channel, data).await
-                        };
-                    }
-                }
-            }
-        });
-        let stderr_task = exec.stderr.map(|mut stderr| {
-            let stderr_handle = handle.clone();
-            tokio::spawn(async move {
-                let mut buffer = [0_u8; 4096];
-                loop {
-                    match stderr.read(&mut buffer).await {
-                        Ok(0) | Err(_) => break,
-                        Ok(size) => {
-                            let _ = stderr_handle
-                                .extended_data(channel, 1, buffer[..size].to_vec())
-                                .await;
-                        }
-                    }
-                }
-            })
-        });
+        let stdout_task = spawn_exec_output(exec.stdout, handle.clone(), channel, stdout_extended);
+        let stderr_task = exec
+            .stderr
+            .map(|stderr| spawn_exec_output(stderr, handle.clone(), channel, true));
         tokio::spawn(async move {
-            let status = if let Some(output_status) = output_status {
-                // The boundary stream's final status includes output delivery
-                // failure. Process wait alone reports only the child's exit.
-                let _ = stdout_task.await;
-                if let Some(task) = stderr_task {
-                    let _ = task.await;
-                }
-                output_status.await.ok()
-            } else {
-                let status = exec.process.wait().await.ok();
-                let _ = stdout_task.await;
-                if let Some(task) = stderr_task {
-                    let _ = task.await;
-                }
-                status
-            };
-            let code = match status {
-                Some(openshell_isolation_interface::contract::BoundaryExitStatus::Exited(code)) => {
-                    code.max(0).cast_unsigned()
-                }
-                Some(openshell_isolation_interface::contract::BoundaryExitStatus::Signaled(
-                    signal,
-                )) => (128_i32.saturating_add(signal)).max(0).cast_unsigned(),
-                None => 74,
-            };
+            let (code, output_error) = resolve_exec_result(
+                async { exec.process.wait().await.ok() },
+                output_status,
+                stdout_task,
+                stderr_task,
+            )
+            .await;
             let code = match finisher {
                 Some(finisher) => finisher.finish(&handle, code).await,
                 None => Some(code),
@@ -1468,6 +1419,11 @@ impl SshHandler {
             let Some(code) = code else {
                 return;
             };
+            if let Some(message) = output_error {
+                let _ = handle
+                    .extended_data(channel, 1, message.as_bytes().to_vec())
+                    .await;
+            }
             let _ = handle.eof(channel).await;
             let _ = handle.exit_status_request(channel, code).await;
             let _ = handle.close(channel).await;
@@ -1513,6 +1469,86 @@ impl SshHandler {
         let _ = handle.exit_status_request(channel, 0).await;
         let _ = handle.close(channel).await;
     }
+}
+
+type ExecOutputTask = tokio::task::JoinHandle<std::io::Result<()>>;
+
+fn spawn_exec_output(
+    output: BoundaryOutput,
+    handle: Handle,
+    channel: ChannelId,
+    extended: bool,
+) -> ExecOutputTask {
+    tokio::spawn(forward_exec_output(output, async move |data| {
+        // Drain boundary output even if the SSH connection has closed.
+        let _ = if extended {
+            handle.extended_data(channel, 1, data).await
+        } else {
+            handle.data(channel, data).await
+        };
+    }))
+}
+
+async fn forward_exec_output(
+    mut output: BoundaryOutput,
+    mut send: impl AsyncFnMut(Vec<u8>),
+) -> std::io::Result<()> {
+    use tokio::io::AsyncReadExt;
+
+    let mut buffer = [0; 4096];
+    loop {
+        let size = output.read(&mut buffer).await?;
+        if size == 0 {
+            return Ok(());
+        }
+        send(buffer[..size].to_vec()).await;
+    }
+}
+
+async fn resolve_exec_result(
+    wait_for_process: impl Future<Output = Option<BoundaryExitStatus>>,
+    output_status: Option<tokio::sync::oneshot::Receiver<BoundaryExitStatus>>,
+    stdout_task: ExecOutputTask,
+    stderr_task: Option<ExecOutputTask>,
+) -> (u32, Option<&'static str>) {
+    // A boundary stream reports its final status after output. For a
+    // session without that status, start process wait before joining
+    // the readers, as exit may release their writers.
+    let has_output_status = output_status.is_some();
+    let process_status = if has_output_status {
+        None
+    } else {
+        wait_for_process.await
+    };
+    let stdout_failed = !matches!(stdout_task.await, Ok(Ok(())));
+    let stderr_failed = match stderr_task {
+        Some(task) => !matches!(task.await, Ok(Ok(()))),
+        None => false,
+    };
+    let status = match output_status {
+        Some(output_status) => output_status.await.ok(),
+        None => process_status,
+    };
+    let output_error = if has_output_status && status.is_none() {
+        Some("openshell: exec connection closed before the final result\n")
+    } else if stdout_failed || stderr_failed {
+        Some("openshell: exec output could not be delivered intact\n")
+    } else {
+        None
+    };
+    let code = match status {
+        Some(BoundaryExitStatus::Exited(code)) => code.max(0).cast_unsigned(),
+        Some(BoundaryExitStatus::Signaled(signal)) => {
+            (128_i32.saturating_add(signal)).max(0).cast_unsigned()
+        }
+        None => 74,
+    };
+    let code = if output_error.is_some() && code == 0 {
+        74
+    } else {
+        code
+    };
+    (code, output_error)
 }
 
 async fn send_main_output(handle: &Handle, channel: ChannelId, event: MainOutput) -> bool {

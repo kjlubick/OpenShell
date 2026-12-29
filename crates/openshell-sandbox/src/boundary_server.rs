@@ -2822,16 +2822,16 @@ mod linux {
 
     impl MainAttachment {
         fn exit_status(&self, fallback_code: i32) -> ExitStatusWire {
-            if self.session.output_failed() {
-                return ExitStatusWire::Exited(74);
-            }
             match &self.status {
                 AttachmentStatus::Main(process) => process
                     .exit_status()
                     .unwrap_or(ExitStatusWire::Exited(fallback_code)),
-                AttachmentStatus::Exec(status) => {
-                    (*lock(status)).unwrap_or(ExitStatusWire::Exited(fallback_code))
-                }
+                AttachmentStatus::Exec(status) => match *lock(status) {
+                    // The retained result can replace a successful child exit
+                    // with an output failure. Keep any child failure or signal.
+                    Some(ExitStatusWire::Exited(0)) | None => ExitStatusWire::Exited(fallback_code),
+                    Some(status) => status,
+                },
             }
         }
     }
@@ -4718,6 +4718,13 @@ mod linux {
         fence: InputFence,
     ) -> Result<(), String> {
         let session = attachment.session.clone();
+        // A PTY attachment has one output stream. The control process does
+        // not read a separate stderr stream in that mode.
+        let diagnostic_channel = if session.terminal() {
+            STREAM_STDOUT
+        } else {
+            STREAM_STDERR
+        };
         let (mut reader, writer) = tokio::io::split(stream);
         let writer = Arc::new(tokio::sync::Mutex::new(writer));
         let input = session.acquire_input_if_open().map_err(str::to_string)?;
@@ -4798,12 +4805,12 @@ mod linux {
                 Ok(MainOutput::Stdout(payload)) => (STREAM_STDOUT, payload.to_vec()),
                 Ok(MainOutput::Stderr(payload)) => (STREAM_STDERR, payload.to_vec()),
                 Ok(MainOutput::Exit(code)) => {
-                    let status =
-                        openshell_sandbox_backend::protobuf::encode(&attachment.exit_status(code))
-                            .map_err(|error| format!("encode main process exit: {error}"))?;
-                    break write_stream_frame(&mut *writer.lock().await, STREAM_EXIT, &status)
-                        .await
-                        .map_err(|error| format!("write main process exit: {error}"));
+                    break write_process_exit(
+                        &mut *writer.lock().await,
+                        attachment.exit_status(code),
+                        session.output_failed().then_some(diagnostic_channel),
+                    )
+                    .await;
                 }
                 Err(error) => {
                     if matches!(&attachment.status, AttachmentStatus::Exec(_)) {
@@ -4811,17 +4818,12 @@ mod linux {
                             skipped_chunks = error.skipped,
                             "exec output could not be delivered intact"
                         );
-                        let message = b"openshell: exec output could not be delivered intact\n";
-                        let _ =
-                            write_stream_frame(&mut *writer.lock().await, STREAM_STDERR, message)
-                                .await;
-                        let status = openshell_sandbox_backend::protobuf::encode(
-                            &ExitStatusWire::Exited(74),
+                        break write_process_exit(
+                            &mut *writer.lock().await,
+                            attachment.exit_status(74),
+                            Some(diagnostic_channel),
                         )
-                        .map_err(|error| format!("encode exec output failure: {error}"))?;
-                        break write_stream_frame(&mut *writer.lock().await, STREAM_EXIT, &status)
-                            .await
-                            .map_err(|error| format!("write exec output failure: {error}"));
+                        .await;
                     }
                     tracing::warn!(
                         skipped_chunks = error.skipped,
@@ -4841,6 +4843,24 @@ mod linux {
             session.release_input(owner);
         }
         result
+    }
+
+    async fn write_process_exit(
+        writer: &mut (impl tokio::io::AsyncWrite + Unpin),
+        status: ExitStatusWire,
+        diagnostic_channel: Option<u8>,
+    ) -> Result<(), String> {
+        let status = openshell_sandbox_backend::protobuf::encode(&status)
+            .map_err(|error| format!("encode main process exit: {error}"))?;
+        if let Some(channel) = diagnostic_channel {
+            let message = b"openshell: exec output could not be delivered intact\n";
+            write_stream_frame(writer, channel, message)
+                .await
+                .map_err(|error| format!("write exec output diagnostic: {error}"))?;
+        }
+        write_stream_frame(writer, STREAM_EXIT, &status)
+            .await
+            .map_err(|error| format!("write main process exit: {error}"))
     }
 
     fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -5568,6 +5588,47 @@ mod linux {
                 output.recv().await.expect("terminal exec output"),
                 MainOutput::Exit(74)
             ));
+        }
+
+        #[tokio::test]
+        async fn exec_output_failure_sends_one_diagnostic_and_terminal_status() {
+            for (child_code, expected_code) in [(0, 74), (37, 37)] {
+                let attachment = MainAttachment {
+                    session: MainSession::inert(),
+                    attached: Arc::new(AtomicBool::new(true)),
+                    status: AttachmentStatus::Exec(Arc::new(Mutex::new(Some(
+                        ExitStatusWire::Exited(child_code),
+                    )))),
+                };
+                let (mut reader, mut writer) = tokio::io::duplex(1024);
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    write_process_exit(
+                        &mut writer,
+                        attachment.exit_status(74),
+                        Some(STREAM_STDERR),
+                    )
+                    .await
+                    .unwrap();
+                    drop(writer);
+
+                    let (channel, message) = read_stream_frame(&mut reader).await.unwrap().unwrap();
+                    assert_eq!(channel, STREAM_STDERR);
+                    assert_eq!(
+                        message.as_slice(),
+                        b"openshell: exec output could not be delivered intact\n"
+                    );
+                    let (channel, payload) = read_stream_frame(&mut reader).await.unwrap().unwrap();
+                    assert_eq!(channel, STREAM_EXIT);
+                    assert_eq!(
+                        openshell_sandbox_backend::protobuf::decode::<ExitStatusWire>(&payload)
+                            .unwrap(),
+                        ExitStatusWire::Exited(expected_code),
+                    );
+                    assert!(read_stream_frame(&mut reader).await.unwrap().is_none());
+                })
+                .await
+                .expect("exec diagnostic and terminal status timed out");
+            }
         }
 
         #[test]

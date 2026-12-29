@@ -1,13 +1,14 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Real SSH sessions with controlled boundary I/O, including stalled stdin.
+//! SSH exec completion and real sessions with controlled boundary I/O.
 
 #[cfg(test)]
 use openshell_sandbox_backend::test_support as rpc_test;
 
 use super::input::MAX_PENDING_INPUT;
 use super::tests::test_client;
+use super::{forward_exec_output, resolve_exec_result};
 use openshell_isolation_interface::contract::{
     BackendError, BoundaryExitStatus, BoundarySignal, ExecSpec,
 };
@@ -19,7 +20,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
 use tokio::sync::{mpsc, oneshot, watch};
 
 const DEADLINE: Duration = Duration::from_secs(5);
@@ -179,6 +180,190 @@ async fn start_exec(
     channel.exec(true, "cat").await.unwrap();
     assert!(matches!(channel.wait().await, Some(ChannelMsg::Success)));
     channel
+}
+
+enum ReaderFailure {
+    ReadError,
+    Panic,
+}
+
+struct FailingReader {
+    prefix: Option<&'static [u8]>,
+    failure: ReaderFailure,
+}
+
+impl AsyncRead for FailingReader {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        if let Some(prefix) = self.prefix.take() {
+            buffer.put_slice(prefix);
+            return Poll::Ready(Ok(()));
+        }
+        match self.failure {
+            ReaderFailure::ReadError => {
+                Poll::Ready(Err(std::io::Error::other("injected I/O error")))
+            }
+            ReaderFailure::Panic => panic!("injected SSH reader task failure"),
+        }
+    }
+}
+
+async fn check_local_exec_output_failure(
+    failure: ReaderFailure,
+    on_stderr: bool,
+    separate_status: Option<i32>,
+    expected_status: u32,
+) {
+    tokio::time::timeout(DEADLINE, async {
+        let (send_prefix, mut prefix) = mpsc::unbounded_channel();
+        let reader = FailingReader {
+            prefix: Some(b"output prefix"),
+            failure,
+        };
+        let failed_task = tokio::spawn(forward_exec_output(Box::new(reader), async move |data| {
+            send_prefix.send(data).unwrap();
+        }));
+        let (stdout_task, stderr_task) = if on_stderr {
+            (tokio::spawn(async { Ok(()) }), Some(failed_task))
+        } else {
+            (failed_task, None)
+        };
+        let output_status = separate_status.map(|code| {
+            let (send, receive) = oneshot::channel();
+            send.send(BoundaryExitStatus::Exited(code)).unwrap();
+            receive
+        });
+        let wait_for_process = async {
+            assert!(
+                separate_status.is_none(),
+                "process wait must be skipped when the boundary supplies a final status"
+            );
+            Some(BoundaryExitStatus::Exited(0))
+        };
+        let (status, diagnostic) =
+            resolve_exec_result(wait_for_process, output_status, stdout_task, stderr_task).await;
+        assert_eq!(prefix.recv().await.unwrap(), b"output prefix");
+        assert!(prefix.recv().await.is_none());
+        assert_eq!(status, expected_status);
+        assert_eq!(
+            diagnostic,
+            Some("openshell: exec output could not be delivered intact\n")
+        );
+    })
+    .await
+    .expect("a local reader failure blocked exec completion");
+}
+
+#[tokio::test]
+async fn exec_output_read_error_preserves_prefix_and_fails_successful_exit() {
+    check_local_exec_output_failure(ReaderFailure::ReadError, false, None, 74).await;
+    check_local_exec_output_failure(ReaderFailure::ReadError, false, Some(0), 74).await;
+}
+
+#[tokio::test]
+async fn exec_output_task_panic_preserves_prefix_and_meaningful_exit() {
+    check_local_exec_output_failure(ReaderFailure::Panic, true, None, 74).await;
+    check_local_exec_output_failure(ReaderFailure::Panic, true, Some(0), 74).await;
+    check_local_exec_output_failure(ReaderFailure::Panic, true, Some(37), 37).await;
+}
+
+async fn check_exec_output_failure(
+    boundary_status: Option<i32>,
+    expected_diagnostic: &[u8],
+    expected_status: u32,
+) {
+    tokio::time::timeout(DEADLINE, async {
+        let (mut session, mut control) = exec_session();
+        let (send_status, receive_status) = oneshot::channel();
+        session.output_status = Some(receive_status);
+        let client = test_client(
+            None,
+            rpc_test::exec(Arc::new(TestExec(Mutex::new([session].into())))),
+            russh::client::Config::default(),
+        )
+        .await;
+        let mut channel = start_exec(&client).await;
+
+        control.stdout.write_all(b"stdout prefix\n").await.unwrap();
+        control.stderr.write_all(b"stderr prefix\n").await.unwrap();
+        // Ensure the prefix has reached the client before closing the stream.
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        while stdout.len() < b"stdout prefix\n".len() || stderr.len() < b"stderr prefix\n".len() {
+            match channel.wait().await.unwrap() {
+                ChannelMsg::Data { data } => stdout.extend_from_slice(&data),
+                ChannelMsg::ExtendedData { data, ext: 1 } => stderr.extend_from_slice(&data),
+                message => panic!("expected output before exit, got {message:?}"),
+            }
+        }
+        control
+            .process
+            .status
+            .send_replace(Some(BoundaryExitStatus::Exited(0)));
+        if let Some(status) = boundary_status {
+            control
+                .stderr
+                .write_all(b"openshell: exec output could not be delivered intact\n")
+                .await
+                .unwrap();
+            send_status
+                .send(BoundaryExitStatus::Exited(status))
+                .unwrap();
+        } else {
+            drop(send_status);
+        }
+        drop((control.stdout, control.stderr));
+
+        let mut statuses = Vec::new();
+        let mut saw_eof = false;
+        while let Some(message) = channel.wait().await {
+            match message {
+                ChannelMsg::Data { data } => stdout.extend_from_slice(&data),
+                ChannelMsg::ExtendedData { data, ext: 1 } => {
+                    assert!(!saw_eof, "diagnostic must arrive before SSH EOF");
+                    stderr.extend_from_slice(&data);
+                }
+                ChannelMsg::Eof => saw_eof = true,
+                ChannelMsg::ExitStatus { exit_status } => {
+                    assert!(saw_eof, "SSH EOF must precede the exit status");
+                    statuses.push(exit_status);
+                }
+                ChannelMsg::Close => break,
+                _ => {}
+            }
+        }
+        assert_eq!(stdout, b"stdout prefix\n");
+        assert_eq!(
+            stderr,
+            [b"stderr prefix\n".as_slice(), expected_diagnostic].concat()
+        );
+        assert_eq!(statuses, [expected_status]);
+    })
+    .await
+    .expect("output failure blocked SSH exec completion");
+}
+
+#[tokio::test]
+async fn exec_output_transport_cutoff_preserves_prefix_and_reports_failure() {
+    check_exec_output_failure(
+        None,
+        b"openshell: exec connection closed before the final result\n",
+        74,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn exec_output_preserves_boundary_failure_without_repeating_diagnostic() {
+    check_exec_output_failure(
+        Some(37),
+        b"openshell: exec output could not be delivered intact\n",
+        37,
+    )
+    .await;
 }
 
 #[tokio::test]

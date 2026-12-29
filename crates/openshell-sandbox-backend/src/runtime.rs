@@ -1258,22 +1258,23 @@ async fn pump_process_responses(
         match read_stream_frame(&mut network).await {
             Ok(Some((STREAM_STDOUT, payload))) => {
                 if stdout.write_all(&payload).await.is_err() {
-                    break BoundaryExitStatus::Exited(74);
+                    break None;
                 }
             }
             Ok(Some((STREAM_STDERR, payload))) => {
                 if stderr.write_all(&payload).await.is_err() {
-                    break BoundaryExitStatus::Exited(74);
+                    break None;
                 }
             }
             Ok(Some((STREAM_EXIT, payload))) => {
                 break crate::protobuf::decode::<ExitStatusWire>(&payload)
-                    .map_or(BoundaryExitStatus::Exited(74), Into::into);
+                    .ok()
+                    .map(Into::into);
             }
-            Ok(None | Some(_)) | Err(_) => break BoundaryExitStatus::Exited(74),
+            Ok(None | Some(_)) | Err(_) => break None,
         }
     };
-    if let Some(completion) = completion {
+    if let (Some(completion), Some(status)) = (completion, status) {
         let _ = completion.send(status);
     }
 }
@@ -3242,8 +3243,9 @@ pub struct ExecSession {
     pub stderr: Option<BoundaryOutput>,
     /// PTY control, present when a terminal was requested.
     pub terminal: Option<Arc<BoundaryTerminal>>,
-    /// Final status of the attached output stream, including delivery failure.
-    /// The process handle's stable wait status remains independent of attachment.
+    /// Final status reported by the boundary for the attached output stream.
+    /// The sender closes without a status if the stream ends before delivering
+    /// a valid exit frame. The process handle's stable wait status is independent.
     pub output_status: Option<tokio::sync::oneshot::Receiver<BoundaryExitStatus>>,
 }
 
@@ -5301,10 +5303,12 @@ mod tests {
         drop(session.stdin);
         drop(session.stdout);
         drop(session.stderr);
-        assert_eq!(
-            output_status.await.unwrap(),
-            BoundaryExitStatus::Exited(74),
-            "missing stream exit must fail even when the process exits cleanly"
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), output_status)
+                .await
+                .expect("missing stream exit must not leave output status pending")
+                .is_err(),
+            "missing stream exit must be distinguishable from a boundary-reported failure"
         );
         let attachment = session.process.attach().await.unwrap();
         drop(attachment);

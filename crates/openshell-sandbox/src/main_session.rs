@@ -19,7 +19,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Notify;
 use tokio::sync::watch;
 
-use openshell_isolation_interface::contract::BoundarySignal;
+use openshell_isolation_interface::contract::{BoundaryOutput, BoundarySignal};
 
 use crate::container_log::{AgentOutputSink, AgentStream};
 use crate::process::ProcessIo;
@@ -368,6 +368,7 @@ pub struct MainSession {
     boundary_terminal: Option<Arc<dyn BoundaryTerminal>>,
     readers_remaining: AtomicUsize,
     readers_done: Notify,
+    child_output_read_failed: AtomicBool,
     finished: AtomicBool,
     terminal_attachments: Mutex<TerminalAttachmentState>,
     terminal_attachments_done: Notify,
@@ -400,6 +401,7 @@ impl MainSession {
             boundary_terminal: None,
             readers_remaining: AtomicUsize::new(0),
             readers_done: Notify::new(),
+            child_output_read_failed: AtomicBool::new(false),
             finished: AtomicBool::new(false),
             terminal_attachments: Mutex::new(TerminalAttachmentState {
                 active: 0,
@@ -455,6 +457,7 @@ impl MainSession {
             boundary_terminal: None,
             readers_remaining: AtomicUsize::new(if terminal { 1 } else { 2 }),
             readers_done: Notify::new(),
+            child_output_read_failed: AtomicBool::new(false),
             finished: AtomicBool::new(false),
             terminal_attachments: Mutex::new(TerminalAttachmentState {
                 active: 0,
@@ -496,8 +499,9 @@ impl MainSession {
             pty_master: None,
             boundary_process: Some(process),
             boundary_terminal: terminal,
-            readers_remaining: AtomicUsize::new(if terminal_mode { 1 } else { 2 }),
+            readers_remaining: AtomicUsize::new(1 + usize::from(stderr.is_some())),
             readers_done: Notify::new(),
+            child_output_read_failed: AtomicBool::new(false),
             finished: AtomicBool::new(false),
             terminal_attachments: Mutex::new(TerminalAttachmentState {
                 active: 0,
@@ -508,58 +512,9 @@ impl MainSession {
             container_log: None,
             container_log_released: watch::channel(false).0,
         });
-        let stdout_session = Arc::clone(&session);
-        tokio::spawn(async move {
-            let mut stdout = stdout;
-            let mut buffer = [0u8; 4096];
-            loop {
-                match stdout.read(&mut buffer).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(read) => {
-                        if !stdout_session
-                            .output
-                            .publish_lossless(MainOutput::Stdout(Bytes::copy_from_slice(
-                                &buffer[..read],
-                            )))
-                            .await
-                            && !stdout_session.output.post_exit.load(Ordering::Acquire)
-                        {
-                            if let Some(process) = stdout_session.boundary_process.as_ref() {
-                                let _ = process.terminate().await;
-                            }
-                            break;
-                        }
-                    }
-                }
-            }
-            stdout_session.reader_finished();
-        });
-        if let Some(mut stderr) = stderr {
-            let stderr_session = Arc::clone(&session);
-            tokio::spawn(async move {
-                let mut buffer = [0u8; 4096];
-                loop {
-                    match stderr.read(&mut buffer).await {
-                        Ok(0) | Err(_) => break,
-                        Ok(read) => {
-                            if !stderr_session
-                                .output
-                                .publish_lossless(MainOutput::Stderr(Bytes::copy_from_slice(
-                                    &buffer[..read],
-                                )))
-                                .await
-                                && !stderr_session.output.post_exit.load(Ordering::Acquire)
-                            {
-                                if let Some(process) = stderr_session.boundary_process.as_ref() {
-                                    let _ = process.terminate().await;
-                                }
-                                break;
-                            }
-                        }
-                    }
-                }
-                stderr_session.reader_finished();
-            });
+        session.spawn_boundary_reader(stdout, AgentStream::Stdout);
+        if let Some(stderr) = stderr {
+            session.spawn_boundary_reader(stderr, AgentStream::Stderr);
         }
         tokio::spawn(async move {
             let mut stdin = stdin;
@@ -576,6 +531,48 @@ impl MainSession {
             }
         });
         session
+    }
+
+    fn spawn_boundary_reader(self: &Arc<Self>, mut reader: BoundaryOutput, stream: AgentStream) {
+        let session = Arc::clone(self);
+        let reads_pty_master = session.terminal && stream == AgentStream::Stdout;
+        tokio::spawn(async move {
+            let mut buffer = [0u8; 4096];
+            loop {
+                let read = match reader.read(&mut buffer).await {
+                    Ok(0) => break,
+                    Ok(read) => read,
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    // Linux PTY masters report EIO when the last slave closes.
+                    Err(error)
+                        if reads_pty_master && error.raw_os_error() == Some(nix::libc::EIO) =>
+                    {
+                        break;
+                    }
+                    Err(_) => {
+                        // The retained prefix and the other stream are still usable.
+                        session
+                            .child_output_read_failed
+                            .store(true, Ordering::Release);
+                        break;
+                    }
+                };
+                let bytes = Bytes::copy_from_slice(&buffer[..read]);
+                let event = match stream {
+                    AgentStream::Stdout => MainOutput::Stdout(bytes),
+                    AgentStream::Stderr => MainOutput::Stderr(bytes),
+                };
+                if !session.output.publish_lossless(event).await
+                    && !session.output.post_exit.load(Ordering::Acquire)
+                {
+                    if let Some(process) = session.boundary_process.as_ref() {
+                        let _ = process.terminate().await;
+                    }
+                    break;
+                }
+            }
+            session.reader_finished();
+        });
     }
 
     fn start_io(
@@ -780,7 +777,7 @@ impl MainSession {
         } else {
             let _ = tokio::time::timeout(timeout, self.wait_for_output_readers()).await;
         }
-        let code = if self.output.failed.load(Ordering::Acquire) {
+        let code = if exit_code == 0 && self.output_failed() {
             74
         } else {
             exit_code
@@ -791,6 +788,7 @@ impl MainSession {
     #[must_use]
     pub fn output_failed(&self) -> bool {
         self.output.failed.load(Ordering::Acquire)
+            || self.child_output_read_failed.load(Ordering::Acquire)
     }
 
     async fn wait_for_output_readers(&self) {
@@ -1043,7 +1041,7 @@ pub(crate) fn set_nonblocking(file: &std::fs::File) -> Result<(), nix::errno::Er
 mod tests {
     use super::*;
     use openshell_isolation_interface::contract::{
-        BackendError, BoundaryExitStatus, BoundaryInput, BoundaryOutput,
+        BackendError, BoundaryExitStatus, BoundaryInput,
     };
 
     struct TestBoundaryProcess {
@@ -1068,6 +1066,99 @@ mod tests {
 
     struct TestBoundaryTerminal {
         size: Mutex<Option<(u16, u16)>>,
+    }
+
+    struct OutputThenError {
+        prefix: Option<&'static [u8]>,
+        errno: i32,
+    }
+
+    impl tokio::io::AsyncRead for OutputThenError {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            if let Some(prefix) = self.prefix.take() {
+                buf.put_slice(prefix);
+                return std::task::Poll::Ready(Ok(()));
+            }
+            std::task::Poll::Ready(Err(std::io::Error::from_raw_os_error(self.errno)))
+        }
+    }
+
+    async fn check_boundary_output_error(
+        stream: AgentStream,
+        pty: bool,
+        exit_code: i32,
+        expected_code: i32,
+    ) {
+        let failing_reader: BoundaryOutput = Box::new(OutputThenError {
+            prefix: Some(b"intact prefix"),
+            errno: nix::libc::EIO,
+        });
+        let (stdout, stderr): (BoundaryOutput, Option<BoundaryOutput>) = match stream {
+            AgentStream::Stdout => (
+                failing_reader,
+                (!pty).then(|| Box::new(tokio::io::empty()) as BoundaryOutput),
+            ),
+            AgentStream::Stderr => (Box::new(tokio::io::empty()), Some(failing_reader)),
+        };
+        let terminal = pty.then(|| {
+            Arc::new(TestBoundaryTerminal {
+                size: Mutex::new(None),
+            }) as Arc<dyn BoundaryTerminal>
+        });
+        let process = Arc::new(TestBoundaryProcess {
+            signals: Mutex::new(Vec::new()),
+        });
+        let session = MainSession::from_boundary(
+            ProcessAttachment {
+                stdin: Box::new(tokio::io::sink()),
+                stdout,
+                stderr,
+                terminal,
+            },
+            process,
+        );
+        let mut output = session.subscribe();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            session.finish_remote(exit_code, false).await;
+            match (stream, output.recv().await.unwrap()) {
+                (AgentStream::Stdout, MainOutput::Stdout(data))
+                | (AgentStream::Stderr, MainOutput::Stderr(data)) => {
+                    assert_eq!(data, b"intact prefix"[..]);
+                }
+                (_, event) => panic!("unexpected output: {event:?}"),
+            }
+            match output.recv().await.unwrap() {
+                MainOutput::Exit(code) => assert_eq!(code, expected_code),
+                event => panic!("unexpected output: {event:?}"),
+            }
+            assert_eq!(session.output_failed(), !pty);
+        })
+        .await
+        .expect("boundary output and terminal status timed out");
+    }
+
+    #[tokio::test]
+    async fn boundary_stdout_read_error_preserves_prefix_and_fails_exec() {
+        check_boundary_output_error(AgentStream::Stdout, false, 0, 74).await;
+    }
+
+    #[tokio::test]
+    async fn boundary_stderr_read_error_preserves_prefix_and_fails_exec() {
+        check_boundary_output_error(AgentStream::Stderr, false, 0, 74).await;
+    }
+
+    #[tokio::test]
+    async fn boundary_read_error_preserves_nonzero_exit() {
+        check_boundary_output_error(AgentStream::Stderr, false, 37, 37).await;
+    }
+
+    #[tokio::test]
+    async fn boundary_pty_eio_is_clean_eof() {
+        check_boundary_output_error(AgentStream::Stdout, true, 0, 0).await;
     }
 
     #[async_trait::async_trait]

@@ -356,12 +356,17 @@ If streamed stdin exceeds the 4 MiB limit, the CLI reports an error and warns th
 
 The command's exit code is propagated to the CLI, so `exec` works in scripts that check return codes.
 Large stdout and stderr streams are delivered before a successful exit. A slow
-reader backpressures the command. If output delivery fails, `exec` returns a
-failure instead of reporting success with incomplete output.
+reader backpressures the command. If reading the child's output fails,
+`exec` delivers any buffered output it can and reports incomplete delivery.
+A successful command exit becomes exit code 74. A nonzero command exit is
+preserved.
 If a background process keeps stdout or stderr open for more than 30 seconds
 after the command exits, `exec` reports an output delivery failure.
 
-A failed final gRPC status also makes the CLI report failure, even if the remote command reported exit code zero. The CLI does not automatically retry the execution.
+A connection that closes before OpenShell receives the final result also
+fails the exec. A failed final gRPC status makes the CLI report failure even
+if it received a zero command exit. The CLI does not automatically retry the
+execution.
 
 Run an interactive shell with a TTY:
 
