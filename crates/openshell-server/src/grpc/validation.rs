@@ -63,15 +63,6 @@ pub(super) fn validate_exec_request_fields(req: &ExecSandboxRequest) -> Result<(
         }
         reject_null_char(arg, &format!("command[{i}]"))?;
     }
-    for (key, value) in &req.environment {
-        if value.len() > MAX_EXEC_ARG_LEN {
-            return Err(invalid_argument(
-                "environment",
-                format!("environment value for '{key}' exceeds {MAX_EXEC_ARG_LEN} byte limit"),
-            ));
-        }
-        reject_control_chars(value, "environment")?;
-    }
     validate_exec_env_entries(&req.environment, "environment")?;
     if !req.workdir.is_empty() {
         if req.workdir.len() > MAX_EXEC_WORKDIR_LEN {
@@ -524,52 +515,87 @@ pub(super) fn validate_caller_annotations(
 /// `exec_python()` sends a serialized callable via this key.
 const EXEC_ALLOWED_OPENSHELL_KEYS: &[&str] = &["OPENSHELL_PYFUNC_B64"];
 
-/// Maximum total serialized size of user environment (bytes). The drivers
-/// serialize the full map as JSON into a single `OPENSHELL_USER_ENVIRONMENT`
-/// env var; capping the input prevents driver/runtime-specific startup
-/// failures from oversized env blocks.
-const MAX_ENV_SERIALIZED_SIZE: usize = 256 * 1024; // 256 KiB
+/// Maximum combined UTF-8 bytes in caller-supplied environment keys and
+/// values, before JSON serialization for creation or shell quoting for exec.
+const MAX_ENV_KEY_VALUE_BYTES: usize = 256 * 1024;
+
+enum EnvironmentUse {
+    SandboxCreation,
+    Exec,
+}
 
 fn validate_env_entries(
     map: &std::collections::HashMap<String, String>,
     field_name: &str,
 ) -> Result<(), Status> {
     let total_size: usize = map.iter().map(|(k, v)| k.len() + v.len()).sum();
-    if total_size > MAX_ENV_SERIALIZED_SIZE {
+    if total_size > MAX_ENV_KEY_VALUE_BYTES {
         return Err(invalid_argument(
             field_name,
             format!(
-                "{field_name} total size exceeds {MAX_ENV_SERIALIZED_SIZE} byte limit ({total_size} bytes)"
+                "{field_name} total size exceeds {MAX_ENV_KEY_VALUE_BYTES} byte limit ({total_size} bytes)"
             ),
         ));
     }
-    validate_env_entries_inner(map, field_name, &[])
+    validate_env_entries_inner(map, field_name, EnvironmentUse::SandboxCreation)
 }
 
 fn validate_exec_env_entries(
     map: &std::collections::HashMap<String, String>,
     field_name: &str,
 ) -> Result<(), Status> {
-    validate_env_entries_inner(map, field_name, EXEC_ALLOWED_OPENSHELL_KEYS)
+    if map.len() > MAX_ENVIRONMENT_ENTRIES {
+        return Err(invalid_argument(
+            field_name,
+            format!("{field_name} exceeds {MAX_ENVIRONMENT_ENTRIES} entry limit"),
+        ));
+    }
+
+    let mut total_size = 0_usize;
+    for (key, value) in map {
+        if value.len() > MAX_EXEC_ARG_LEN {
+            return Err(invalid_argument(
+                field_name,
+                format!("{field_name} value exceeds {MAX_EXEC_ARG_LEN} byte limit"),
+            ));
+        }
+        total_size = total_size
+            .saturating_add(key.len())
+            .saturating_add(value.len());
+        if total_size > MAX_ENV_KEY_VALUE_BYTES {
+            return Err(invalid_argument(
+                field_name,
+                format!("{field_name} total size exceeds {MAX_ENV_KEY_VALUE_BYTES} byte limit"),
+            ));
+        }
+    }
+    validate_env_entries_inner(map, field_name, EnvironmentUse::Exec)
 }
 
 fn validate_env_entries_inner(
     map: &std::collections::HashMap<String, String>,
     field_name: &str,
-    allowed_openshell_keys: &[&str],
+    environment_use: EnvironmentUse,
 ) -> Result<(), Status> {
+    let allowed_openshell_keys = match environment_use {
+        EnvironmentUse::SandboxCreation => &[],
+        EnvironmentUse::Exec => EXEC_ALLOWED_OPENSHELL_KEYS,
+    };
     for (key, value) in map {
-        if !super::provider::is_valid_env_key(key) {
-            return Err(invalid_argument(
-                field_name,
-                format!("{field_name} keys must match ^[A-Za-z_][A-Za-z0-9_]*$; got '{key}'"),
-            ));
-        }
-        if key.starts_with("OPENSHELL_") && !allowed_openshell_keys.contains(&key.as_str()) {
-            return Err(invalid_argument(
-                field_name,
-                format!("{field_name} keys starting with OPENSHELL_ are reserved; got '{key}'"),
-            ));
+        let key_error = if !super::provider::is_valid_env_key(key) {
+            Some("keys must match ^[A-Za-z_][A-Za-z0-9_]*$")
+        } else if key.starts_with("OPENSHELL_") && !allowed_openshell_keys.contains(&key.as_str()) {
+            Some("keys starting with OPENSHELL_ are reserved")
+        } else {
+            None
+        };
+        if let Some(reason) = key_error {
+            // Creation has already applied its per-key length limit.
+            let message = match environment_use {
+                EnvironmentUse::SandboxCreation => format!("{field_name} {reason}; got '{key}'"),
+                EnvironmentUse::Exec => format!("{field_name} {reason}"),
+            };
+            return Err(invalid_argument(field_name, message));
         }
         reject_control_chars(value, field_name)?;
     }
@@ -2782,6 +2808,81 @@ mod tests {
     }
 
     #[test]
+    fn validate_exec_environment_entry_limit() {
+        let mut req = ExecSandboxRequest {
+            sandbox: "test".into(),
+            command: vec!["echo".into()],
+            ..Default::default()
+        };
+        validate_exec_request_fields(&req).expect("empty environment");
+
+        req.environment = (0..128).map(|i| (format!("VAR_{i}"), "x".into())).collect();
+        validate_exec_request_fields(&req).expect("environment at the entry limit");
+
+        req.environment.insert("EXTRA".into(), "x".into());
+        let err = validate_exec_request_fields(&req).expect_err("environment over the entry limit");
+        assert_eq!(err.code(), Code::InvalidArgument);
+        assert!(
+            err.message()
+                .contains("environment exceeds 128 entry limit")
+        );
+    }
+
+    #[test]
+    fn validate_exec_environment_byte_limit_counts_keys_and_utf8_values() {
+        let mut req = ExecSandboxRequest {
+            sandbox: "test".into(),
+            command: vec!["echo".into()],
+            ..Default::default()
+        };
+        // Eight two-byte names and 32 KiB values exceed the limit by 16 bytes.
+        // Remove eight two-byte characters to reach exactly 256 KiB.
+        req.environment = (0..8)
+            .map(|i| (format!("K{i}"), "é".repeat(16 * 1024 - 1)))
+            .collect();
+        validate_exec_request_fields(&req).expect("environment at the byte limit");
+
+        req.environment.get_mut("K0").unwrap().push('x');
+        let err = validate_exec_request_fields(&req).expect_err("environment over the byte limit");
+        assert_eq!(err.code(), Code::InvalidArgument);
+        assert!(
+            err.message()
+                .contains("environment total size exceeds 262144 byte limit")
+        );
+        assert!(!err.message().contains('é'));
+    }
+
+    #[test]
+    fn validate_exec_environment_preserves_case_distinct_names() {
+        let req = ExecSandboxRequest {
+            sandbox: "test".into(),
+            command: vec!["echo".into()],
+            environment: HashMap::from([
+                ("PATH".into(), "/bin".into()),
+                ("Path".into(), "x".into()),
+            ]),
+            ..Default::default()
+        };
+        validate_exec_request_fields(&req).expect("case-distinct environment names");
+    }
+
+    #[test]
+    fn validate_exec_environment_preserves_value_length_limit() {
+        let mut req = ExecSandboxRequest {
+            sandbox: "test".into(),
+            command: vec!["echo".into()],
+            environment: HashMap::from([("VAR".into(), "x".repeat(32 * 1024))]),
+            ..Default::default()
+        };
+        validate_exec_request_fields(&req).expect("value at the byte limit");
+
+        req.environment.get_mut("VAR").unwrap().push('x');
+        let err = validate_exec_request_fields(&req).expect_err("value over the byte limit");
+        assert_eq!(err.code(), Code::InvalidArgument);
+        assert!(err.message().contains("exceeds 32768 byte limit"));
+    }
+
+    #[test]
     fn validate_exec_still_rejects_null_bytes_in_command_args() {
         let req = ExecSandboxRequest {
             sandbox: "test".to_string(),
@@ -2807,17 +2908,23 @@ mod tests {
     }
 
     #[test]
-    fn validate_exec_still_rejects_newlines_in_env_values() {
-        let req = ExecSandboxRequest {
-            sandbox: "test".to_string(),
-            workspace_scope: None,
-            command: vec!["ls".to_string()],
-            environment: std::iter::once(("VAR".to_string(), "val\nmalicious".to_string()))
-                .collect(),
-            ..Default::default()
-        };
-        let err = validate_exec_request_fields(&req).unwrap_err();
-        assert!(err.message().contains("newline"));
+    fn validate_exec_rejects_control_characters_in_environment_values() {
+        for (value, expected_message) in [
+            ("private\0value", "null bytes"),
+            ("private\nvalue", "newline"),
+            ("private\rvalue", "carriage return"),
+        ] {
+            let req = ExecSandboxRequest {
+                sandbox: "test".into(),
+                command: vec!["ls".into()],
+                environment: HashMap::from([("VAR".into(), value.into())]),
+                ..Default::default()
+            };
+            let err = validate_exec_request_fields(&req).unwrap_err();
+            assert_eq!(err.code(), Code::InvalidArgument);
+            assert!(err.message().contains(expected_message));
+            assert!(!err.message().contains("private"));
+        }
     }
 
     fn driver_config(json: &str) -> prost_types::Struct {

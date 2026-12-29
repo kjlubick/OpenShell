@@ -72,7 +72,7 @@ use russh::ChannelMsg;
 use russh::client::AuthResult;
 
 use super::provider::{
-    get_provider_record, is_valid_env_key, validate_provider_environment_keys_unique_with_catalog,
+    get_provider_record, validate_provider_environment_keys_unique_with_catalog,
 };
 use super::validation::{
     require_gateway_cedar_support, validate_and_canonicalize_policy, validate_dns1123_label,
@@ -4421,12 +4421,6 @@ pub(super) fn validate_exec_start(req: &ExecSandboxRequest) -> Result<(), Status
         return Err(rpc_error::invalid_argument(
             "command",
             "command is required",
-        ));
-    }
-    if req.environment.keys().any(|key| !is_valid_env_key(key)) {
-        return Err(rpc_error::invalid_argument(
-            "environment",
-            "environment keys must match ^[A-Za-z_][A-Za-z0-9_]*$",
         ));
     }
     validate_exec_request_fields(req)

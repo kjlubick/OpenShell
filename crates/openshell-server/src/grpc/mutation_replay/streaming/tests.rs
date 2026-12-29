@@ -210,6 +210,45 @@ fn interactive_fingerprint_uses_start_schema_and_ignores_request_id() {
     );
 }
 
+async fn assert_exec_rpc_rejects_oversized_environment(interactive: bool) {
+    let directory = tempfile::tempdir().unwrap();
+    let state = setup("sqlite::memory:", &directory).await;
+    let mut req = request(&state).await;
+    req.environment = (0..129).map(|i| (format!("VAR_{i}"), "x".into())).collect();
+    let mut messages = register(&state, &sandbox_id(&state, &req).await);
+    let (mut client, server) = wire_client(state, None, None).await;
+
+    // Exercise both durable launch admission and the request-ID-free path.
+    for request_id in [req.request_id.clone(), String::new()] {
+        req.request_id = request_id;
+        let result = exec_rpc(&mut client, req.clone(), interactive).await;
+        assert!(
+            messages.try_recv().is_err(),
+            "oversized exec opened a relay"
+        );
+        let status = result.unwrap_err();
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+        assert_eq!(status.message(), "environment exceeds 128 entry limit");
+        let details = rpc_error::decode_details(&status).unwrap();
+        assert_eq!(
+            details.bad_request().unwrap().field_violations[0].field,
+            "environment"
+        );
+    }
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn unary_exec_rpc_rejects_oversized_environment() {
+    assert_exec_rpc_rejects_oversized_environment(false).await;
+}
+
+#[tokio::test]
+async fn interactive_exec_rpc_rejects_oversized_environment() {
+    assert_exec_rpc_rejects_oversized_environment(true).await;
+}
+
 #[tokio::test]
 async fn concurrent_exec_claims_open_one_relay_and_store_no_secrets() {
     let directory = tempfile::tempdir().unwrap();

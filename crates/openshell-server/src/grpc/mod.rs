@@ -168,7 +168,7 @@ const MAX_ROUTABLE_NAME_LEN: usize = 63;
 const MAX_PROVIDERS: usize = 32;
 /// Maximum length for the `log_level` field.
 const MAX_LOG_LEVEL_LEN: usize = 32;
-/// Maximum number of entries in `spec.environment`.
+/// Maximum number of entries in `spec.environment` or an exec environment map.
 const MAX_ENVIRONMENT_ENTRIES: usize = 128;
 /// Maximum length for an environment map key (bytes).
 const MAX_MAP_KEY_LEN: usize = 256;
