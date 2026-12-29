@@ -25,6 +25,10 @@ use crate::container_log::{AgentOutputSink, AgentStream};
 use crate::process::ProcessIo;
 
 const OUTPUT_BUFFER_BYTES: usize = 1024 * 1024;
+// Bound the deque allocation and the number of separately allocated payloads.
+// Output readers copy each read into its own Bytes, so small records do not pin
+// larger backing buffers. The final slot is reserved for the exit status.
+const OUTPUT_BUFFER_RECORDS: usize = 4096;
 
 #[derive(Clone, Debug)]
 pub enum MainOutput {
@@ -56,9 +60,37 @@ struct OutputLogState {
     consumed_through: u64,
 }
 
+impl OutputLogState {
+    fn push(&mut self, event: MainOutput) -> u64 {
+        let sequence = self.next_sequence;
+        self.next_sequence = sequence
+            .checked_add(1)
+            .expect("main output sequence exhausted");
+        self.retained_bytes += event.len();
+        self.events.push_back(SequencedOutput { sequence, event });
+        self.next_sequence
+    }
+
+    fn evict_front(&mut self) -> bool {
+        let Some(removed) = self.events.pop_front() else {
+            return false;
+        };
+        self.retained_bytes -= removed.event.len();
+        true
+    }
+
+    fn has_exit(&self) -> bool {
+        self.events
+            .back()
+            .is_some_and(|record| matches!(record.event, MainOutput::Exit(_)))
+    }
+}
+
 #[derive(Debug)]
 struct OutputLog {
     state: Mutex<OutputLogState>,
+    byte_limit: usize,
+    record_limit: usize,
     version: watch::Sender<u64>,
     /// Exec output must not discard bytes while its consumer is slow.
     lossless: bool,
@@ -76,6 +108,11 @@ impl OutputLog {
     }
 
     fn with_lossless(lossless: bool) -> Arc<Self> {
+        Self::with_limits(lossless, OUTPUT_BUFFER_BYTES, OUTPUT_BUFFER_RECORDS)
+    }
+
+    fn with_limits(lossless: bool, byte_limit: usize, record_limit: usize) -> Arc<Self> {
+        assert!(record_limit >= 2, "output log needs room for data and exit");
         let (version, _) = watch::channel(0);
         let (space_version, _) = watch::channel(0);
         Arc::new(Self {
@@ -86,6 +123,8 @@ impl OutputLog {
                 consumed_through: 0,
             }),
             version,
+            byte_limit,
+            record_limit,
             lossless,
             space_version,
             failed: AtomicBool::new(false),
@@ -96,23 +135,30 @@ impl OutputLog {
         })
     }
 
+    fn has_room_for_data(&self, state: &OutputLogState, bytes: usize) -> bool {
+        state.events.len() < self.record_limit - 1
+            && bytes <= self.byte_limit - state.retained_bytes
+    }
+
+    /// Publish evictable replay data or append the final status in either mode.
     fn publish(&self, event: MainOutput) {
         let version = {
             let mut state = self.state.lock().expect("main output log lock poisoned");
-            let sequence = state.next_sequence;
-            state.next_sequence = state
-                .next_sequence
-                .checked_add(1)
-                .expect("main output sequence exhausted");
-            state.retained_bytes += event.len();
-            state.events.push_back(SequencedOutput { sequence, event });
-            while state.retained_bytes > OUTPUT_BUFFER_BYTES {
-                let Some(removed) = state.events.pop_front() else {
-                    break;
-                };
-                state.retained_bytes = state.retained_bytes.saturating_sub(removed.event.len());
+            if state.has_exit() {
+                return;
             }
-            state.next_sequence
+            let bytes = event.len();
+            if !matches!(event, MainOutput::Exit(_)) {
+                debug_assert!(!self.lossless, "exec data must wait for room");
+                // Evict before pushing so a full deque does not allocate again.
+                while !self.has_room_for_data(&state, bytes) && state.evict_front() {}
+            }
+            let version = state.push(event);
+            if bytes > self.byte_limit {
+                // Preserve the gap when even an empty history cannot fit the frame.
+                state.evict_front();
+            }
+            version
         };
         self.version.send_replace(version);
     }
@@ -151,42 +197,32 @@ impl OutputLog {
         if self.post_exit.load(Ordering::Acquire) {
             return true;
         }
+        let bytes = event.len();
         let mut space = self.space_version.subscribe();
         loop {
             let _ = space.borrow_and_update();
-            if self.failed.load(Ordering::Acquire) {
-                return false;
-            }
-            let published = {
+            {
                 let mut state = self.state.lock().expect("main output log lock poisoned");
-                while state.retained_bytes + event.len() > OUTPUT_BUFFER_BYTES
+                if self.post_exit.load(Ordering::Acquire) || state.has_exit() {
+                    return true;
+                }
+                if self.failed.load(Ordering::Acquire) {
+                    return false;
+                }
+                while !self.has_room_for_data(&state, bytes)
                     && state
                         .events
                         .front()
                         .is_some_and(|front| front.sequence < state.consumed_through)
                 {
-                    let removed = state.events.pop_front().expect("front was checked");
-                    state.retained_bytes -= removed.event.len();
+                    state.evict_front();
                 }
-                if state.retained_bytes + event.len() > OUTPUT_BUFFER_BYTES {
-                    None
-                } else {
-                    let sequence = state.next_sequence;
-                    state.next_sequence = state
-                        .next_sequence
-                        .checked_add(1)
-                        .expect("main output sequence exhausted");
-                    state.retained_bytes += event.len();
-                    state.events.push_back(SequencedOutput {
-                        sequence,
-                        event: event.clone(),
-                    });
-                    Some(state.next_sequence)
+                if self.has_room_for_data(&state, bytes) {
+                    let version = state.push(event);
+                    drop(state);
+                    self.version.send_replace(version);
+                    return true;
                 }
-            };
-            if let Some(version) = published {
-                self.version.send_replace(version);
-                return true;
             }
             let timed_out = if self.subscribers.load(Ordering::Acquire) == 0 {
                 tokio::time::timeout(stall_timeout, space.changed())
@@ -1037,6 +1073,188 @@ pub(crate) fn set_nonblocking(file: &std::fs::File) -> Result<(), nix::errno::Er
         FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK),
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod output_log_tests {
+    use super::*;
+    use std::future::Future;
+    use std::task::{Context, Waker};
+    use std::time::Duration;
+
+    const TEST_TIMEOUT: Duration = Duration::from_secs(2);
+
+    fn tiny_event(sequence: u8) -> MainOutput {
+        let data = if sequence == 6 {
+            Bytes::new()
+        } else {
+            Bytes::copy_from_slice(&[sequence])
+        };
+        if sequence.is_multiple_of(2) {
+            MainOutput::Stdout(data)
+        } else {
+            MainOutput::Stderr(data)
+        }
+    }
+
+    async fn recv(reader: &mut MainOutputCursor) -> Result<MainOutput, MainOutputLagged> {
+        tokio::time::timeout(TEST_TIMEOUT, reader.recv())
+            .await
+            .expect("output cursor stalled")
+    }
+
+    async fn publish_exec(log: &OutputLog, event: MainOutput) {
+        assert!(
+            tokio::time::timeout(TEST_TIMEOUT, log.publish_lossless(event))
+                .await
+                .expect("frame fits in the output buffer")
+        );
+    }
+
+    async fn expect_tiny_event(reader: &mut MainOutputCursor, sequence: u8) {
+        match (recv(reader).await.unwrap(), tiny_event(sequence)) {
+            (MainOutput::Stdout(actual), MainOutput::Stdout(expected))
+            | (MainOutput::Stderr(actual), MainOutput::Stderr(expected)) => {
+                assert_eq!(actual, expected);
+            }
+            (actual, expected) => panic!("expected {expected:?}, received {actual:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn replay_bounds_tiny_records_and_preserves_the_exit() {
+        let log = OutputLog::with_limits(false, 8, 4);
+        let mut stalled = log.subscribe();
+        for sequence in 0..8 {
+            log.publish(tiny_event(sequence));
+        }
+        {
+            let state = log.state.lock().unwrap();
+            assert_eq!(state.events.len(), 3, "record limit reserves an exit slot");
+            assert_eq!(state.retained_bytes, 2);
+        }
+
+        log.publish(MainOutput::Exit(37));
+        log.publish(tiny_event(8));
+        log.publish(MainOutput::Exit(1));
+        assert_eq!(recv(&mut stalled).await.unwrap_err().skipped, 5);
+
+        for mut reader in [stalled, log.subscribe()] {
+            for sequence in 5..8 {
+                expect_tiny_event(&mut reader, sequence).await;
+            }
+            assert!(matches!(recv(&mut reader).await, Ok(MainOutput::Exit(37))));
+            let next = reader.recv();
+            tokio::pin!(next);
+            assert!(
+                next.as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending()
+            );
+        }
+        let state = log.state.lock().unwrap();
+        assert_eq!(state.events.capacity(), 4);
+        assert_eq!(state.next_sequence, 9);
+    }
+
+    #[tokio::test]
+    async fn exec_bounds_tiny_records_until_a_late_reader_makes_room() {
+        let log = OutputLog::with_limits(true, 8, 4);
+        for sequence in 4..7 {
+            publish_exec(&log, tiny_event(sequence)).await;
+        }
+        let write = log.publish_lossless(tiny_event(7));
+        tokio::pin!(write);
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(write.as_mut().poll(&mut cx).is_pending());
+        {
+            let state = log.state.lock().unwrap();
+            assert_eq!(state.events.len(), 3);
+            assert_eq!(state.retained_bytes, 2);
+        }
+
+        let mut reader = log.subscribe();
+        assert!(write.as_mut().poll(&mut cx).is_pending());
+        expect_tiny_event(&mut reader, 4).await;
+        assert!(tokio::time::timeout(TEST_TIMEOUT, write).await.unwrap());
+        log.publish(MainOutput::Exit(37));
+
+        // The full queue must keep the three unread records ahead of the exit.
+        for sequence in 5..8 {
+            expect_tiny_event(&mut reader, sequence).await;
+        }
+        assert!(matches!(recv(&mut reader).await, Ok(MainOutput::Exit(37))));
+        drop(reader);
+
+        let mut late_reader = log.subscribe();
+        for sequence in 5..8 {
+            expect_tiny_event(&mut late_reader, sequence).await;
+        }
+        assert!(matches!(
+            recv(&mut late_reader).await,
+            Ok(MainOutput::Exit(37))
+        ));
+        let state = log.state.lock().unwrap();
+        assert_eq!(state.events.len(), 4);
+        assert_eq!(state.events.capacity(), 4);
+    }
+
+    #[tokio::test]
+    async fn exec_disconnect_wakes_a_producer_blocked_by_the_record_limit() {
+        let log = OutputLog::with_limits(true, 8, 2);
+        let reader = log.subscribe();
+        publish_exec(&log, tiny_event(0)).await;
+        let write = log.publish_lossless_with_timeout(tiny_event(1), Duration::from_millis(10));
+        tokio::pin!(write);
+        assert!(
+            write
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+
+        drop(reader);
+        assert!(!tokio::time::timeout(TEST_TIMEOUT, write).await.unwrap());
+        assert_eq!(log.state.lock().unwrap().events.len(), 1);
+        assert_eq!(recv(&mut log.subscribe()).await.unwrap_err().skipped, 0);
+    }
+
+    #[tokio::test]
+    async fn exec_payload_limit_handles_full_frames_and_tiny_writes() {
+        use openshell_sandbox_backend::boundary_protocol::MAX_STREAM_FRAME_BYTES;
+
+        // Exercise the wire limit as well as the 4 KiB chunk produced by the process reader.
+        let frame = Bytes::from(vec![b'x'; MAX_STREAM_FRAME_BYTES]);
+        let chunk = Bytes::from(vec![b'y'; 4096]);
+        let log = OutputLog::with_limits(true, frame.len() + chunk.len(), 8);
+        let mut reader = log.subscribe();
+        for event in [
+            MainOutput::Stdout(frame.clone()),
+            MainOutput::Stderr(chunk.clone()),
+        ] {
+            publish_exec(&log, event).await;
+        }
+        let write = log.publish_lossless(tiny_event(2));
+        tokio::pin!(write);
+        assert!(
+            write
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        {
+            let state = log.state.lock().unwrap();
+            assert_eq!(state.events.len(), 2);
+            assert_eq!(state.retained_bytes, frame.len() + chunk.len());
+        }
+
+        assert!(matches!(recv(&mut reader).await, Ok(MainOutput::Stdout(data)) if data == frame));
+        assert!(tokio::time::timeout(TEST_TIMEOUT, write).await.unwrap());
+        log.publish(MainOutput::Exit(37));
+        assert!(matches!(recv(&mut reader).await, Ok(MainOutput::Stderr(data)) if data == chunk));
+        expect_tiny_event(&mut reader, 2).await;
+        assert!(matches!(recv(&mut reader).await, Ok(MainOutput::Exit(37))));
+    }
 }
 
 #[cfg(test)]

@@ -19,6 +19,9 @@ use tokio::sync::watch;
 use openshell_isolation_interface::contract::BoundarySignal;
 
 const OUTPUT_BUFFER_BYTES: usize = 1024 * 1024;
+// Pipe reads copy only the bytes read into each frame. Bound the number of
+// those allocations and deque entries as well as the sum of payload lengths.
+const OUTPUT_BUFFER_RECORDS: usize = 4096;
 
 #[derive(Clone, Debug)]
 pub enum MainOutput {
@@ -52,6 +55,8 @@ struct OutputLogState {
 #[derive(Debug)]
 struct OutputLog {
     state: Mutex<OutputLogState>,
+    byte_limit: usize,
+    record_limit: usize,
     version: watch::Sender<u64>,
     terminal_reported: std::sync::atomic::AtomicBool,
     terminal_reported_notify: Notify,
@@ -59,6 +64,11 @@ struct OutputLog {
 
 impl OutputLog {
     fn new() -> Arc<Self> {
+        Self::with_limits(OUTPUT_BUFFER_BYTES, OUTPUT_BUFFER_RECORDS)
+    }
+
+    fn with_limits(byte_limit: usize, record_limit: usize) -> Arc<Self> {
+        assert!(record_limit >= 2, "output log needs room for data and exit");
         let (version, _) = watch::channel(0);
         Arc::new(Self {
             state: Mutex::new(OutputLogState {
@@ -66,6 +76,8 @@ impl OutputLog {
                 retained_bytes: 0,
                 next_sequence: 0,
             }),
+            byte_limit,
+            record_limit,
             version,
             terminal_reported: std::sync::atomic::AtomicBool::new(false),
             terminal_reported_notify: Notify::new(),
@@ -75,18 +87,37 @@ impl OutputLog {
     fn publish(&self, event: MainOutput) {
         let version = {
             let mut state = self.state.lock().expect("main output log lock poisoned");
+            // Descendants can still write after the remote drain deadline.
+            if state
+                .events
+                .back()
+                .is_some_and(|entry| matches!(entry.event, MainOutput::Exit(_)))
+            {
+                return;
+            }
             let sequence = state.next_sequence;
             state.next_sequence = state
                 .next_sequence
                 .checked_add(1)
                 .expect("main output sequence exhausted");
-            state.retained_bytes += event.len();
-            state.events.push_back(SequencedOutput { sequence, event });
-            while state.retained_bytes > OUTPUT_BUFFER_BYTES {
-                let Some(removed) = state.events.pop_front() else {
-                    break;
-                };
-                state.retained_bytes = state.retained_bytes.saturating_sub(removed.event.len());
+            let length = event.len();
+            if length > self.byte_limit {
+                // An oversized frame truncates the entire history, including itself.
+                state.events.clear();
+                state.retained_bytes = 0;
+            } else {
+                if !matches!(event, MainOutput::Exit(_)) {
+                    // Keep one slot for exit and evict before pushing so a
+                    // full deque does not grow just to discard its oldest entry.
+                    while state.events.len() >= self.record_limit - 1
+                        || state.retained_bytes > self.byte_limit - length
+                    {
+                        let removed = state.events.pop_front().expect("full output log");
+                        state.retained_bytes -= removed.event.len();
+                    }
+                }
+                state.retained_bytes += length;
+                state.events.push_back(SequencedOutput { sequence, event });
             }
             state.next_sequence
         };
@@ -758,6 +789,97 @@ mod tests {
             output.recv().await.expect("resume at oldest retained event"),
             MainOutput::Stdout(data) if data.len() == chunk.len()
         ));
+    }
+
+    #[test]
+    fn tiny_output_bounds_retained_records_and_capacity() {
+        let log = OutputLog::new();
+        let records = 4608_u64;
+        for index in 0..records {
+            let event = if index.is_multiple_of(2) {
+                MainOutput::Stdout(Bytes::copy_from_slice(b"o"))
+            } else {
+                MainOutput::Stderr(Bytes::copy_from_slice(b"e"))
+            };
+            log.publish(event);
+        }
+
+        // The byte budget alone would retain every one-byte record.
+        let state = log.state.lock().unwrap();
+        assert_eq!(state.events.len(), 4095);
+        assert_eq!(state.retained_bytes, 4095);
+        assert!(state.events.capacity() <= 4096);
+        assert_eq!(state.next_sequence, records);
+    }
+
+    #[tokio::test]
+    async fn mixed_output_replays_the_tail_and_keeps_the_exit_after_remote_drain() {
+        use openshell_sandbox_backend::boundary_protocol::MAX_STREAM_FRAME_BYTES;
+
+        let mut session = MainSession::inert();
+        let inner = Arc::get_mut(&mut session).expect("sole test session reference");
+        inner.output = OutputLog::with_limits(MAX_STREAM_FRAME_BYTES + 2, 5);
+        inner.readers_remaining = AtomicUsize::new(1);
+        let mut stalled = session.subscribe();
+        let max_frame = Bytes::from(vec![b'x'; MAX_STREAM_FRAME_BYTES]);
+
+        session.publish(MainOutput::Stdout(Bytes::from_static(b"a")));
+        session.publish(MainOutput::Stderr(Bytes::from_static(b"b")));
+        // Pipe readers treat zero bytes as EOF. Inject empty events to ensure
+        // all queue entries count against the record limit.
+        session.publish(MainOutput::Stdout(Bytes::new()));
+        session.publish(MainOutput::Stderr(Bytes::from_static(b"c")));
+        session.publish(MainOutput::Stdout(Bytes::from_static(b"d")));
+        session.publish(MainOutput::Stderr(Bytes::from_static(b"e")));
+        assert_eq!(session.output_window(), (2, 6, true));
+        session.publish(MainOutput::Stdout(max_frame.clone()));
+        assert_eq!(session.output_window(), (4, 7, true));
+        session.publish(MainOutput::Stderr(Bytes::from_static(b"f")));
+        session.publish(MainOutput::Stdout(Bytes::new()));
+        assert_eq!(session.output_window(), (5, 9, true));
+
+        session
+            .finish_remote_with_timeout(37, false, std::time::Duration::ZERO)
+            .await;
+        session.publish(MainOutput::Stdout(Bytes::from_static(b"descendant")));
+        session.publish(MainOutput::Exit(91));
+        assert_eq!(session.output_window(), (5, 10, true));
+        {
+            let state = session.output.state.lock().unwrap();
+            assert_eq!(state.events.len(), 5);
+            assert_eq!(state.retained_bytes, MAX_STREAM_FRAME_BYTES + 2);
+        }
+
+        assert_eq!(stalled.recv().await.unwrap_err().skipped, 5);
+        let mut late = session.subscribe();
+        for output in [&mut stalled, &mut late] {
+            assert!(
+                matches!(output.recv().await.unwrap(), MainOutput::Stderr(data) if data == b"e"[..])
+            );
+            assert!(
+                matches!(output.recv().await.unwrap(), MainOutput::Stdout(data) if data == max_frame)
+            );
+            assert!(
+                matches!(output.recv().await.unwrap(), MainOutput::Stderr(data) if data == b"f"[..])
+            );
+            assert!(
+                matches!(output.recv().await.unwrap(), MainOutput::Stdout(data) if data.is_empty())
+            );
+            assert!(matches!(output.recv().await.unwrap(), MainOutput::Exit(37)));
+        }
+    }
+
+    #[tokio::test]
+    async fn oversized_output_truncates_history_and_advances_sequence() {
+        let log = OutputLog::with_limits(2, 3);
+        let mut output = log.subscribe();
+        log.publish(MainOutput::Stdout(Bytes::from_static(b"a")));
+        log.publish(MainOutput::Stdout(Bytes::from_static(b"too large")));
+        assert_eq!(output.recv().await.unwrap_err().skipped, 2);
+        log.publish(MainOutput::Stderr(Bytes::from_static(b"cd")));
+        assert!(
+            matches!(output.recv().await.unwrap(), MainOutput::Stderr(data) if data == b"cd"[..])
+        );
     }
 
     #[tokio::test]
