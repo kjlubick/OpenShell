@@ -573,7 +573,7 @@ mod tests {
     async fn exit_deadline_stops_pending_and_queued_terminal_writes() {
         let (started, write_started) = oneshot::channel();
         let (resume, blocked) = std::sync::mpsc::channel();
-        let (attempted, mut writes) = mpsc::unbounded_channel();
+        let (attempted, mut recorded) = mpsc::unbounded_channel();
         let mut started = Some(started);
         let writer = TerminalWriter::with_writer(move |_, bytes| {
             attempted.send(bytes.to_vec()).unwrap();
@@ -642,8 +642,8 @@ mod tests {
             .write(TerminalStream::Stdout, &mut b"sentinel".to_vec())
             .await
             .unwrap();
-        assert_eq!(writes.try_recv().unwrap(), b"first");
-        assert_eq!(writes.try_recv().unwrap(), b"sentinel");
-        assert!(writes.try_recv().is_err());
+        assert_eq!(recorded.try_recv().unwrap(), b"first");
+        assert_eq!(recorded.try_recv().unwrap(), b"sentinel");
+        assert!(recorded.try_recv().is_err());
     }
 }

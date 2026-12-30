@@ -170,7 +170,7 @@ impl TerminalFilter {
                 self.pending.extend_from_slice(bytes);
                 self.state = State::CsiHeader;
             }
-            (State::CsiHeader, ESC) => self.start_escape(),
+            (State::CsiHeader | State::Text, ESC) => self.start_escape(),
             (State::CsiHeader, ST | 0x18 | 0x1a) => self.reset(),
             (State::CsiHeader, 0x40..=0x7e) => {
                 self.finish_csi(bytes, output);
@@ -179,7 +179,6 @@ impl TerminalFilter {
                 self.extend_pending(bytes, MAX_CONTROL_HEADER_BYTES);
             }
             (State::CsiHeader, _) => self.pending.clear(),
-            (State::Text, ESC) => self.start_escape(),
             (State::Text, _) => output.extend_from_slice(bytes),
             (State::Escape, ESC) if self.pending.last() != Some(&ESC) => self.start_escape(),
             (State::Escape, ESC | 0x20..=0x2f) => {

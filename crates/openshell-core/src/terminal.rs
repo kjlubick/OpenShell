@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Render untrusted data at the point where OpenShell displays it.
+//! Render untrusted data before displaying it.
 
 use std::borrow::Cow;
 use std::fmt::Write;
