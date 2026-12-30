@@ -5,12 +5,15 @@
 
 mod helpers;
 
+use std::fs::File;
 use std::path::Path;
 use std::process::{Output, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use helpers::{build_ca, build_client_cert, build_server_cert};
+use nix::errno::Errno;
+use nix::pty::{Winsize, openpty};
 use openshell_core::proto::{self, exec_sandbox_event, exec_sandbox_input};
 use openshell_core::replica_routing::{OWNER_REPLICA_HEADER, ROUTE_REPLICA_HEADER};
 use openshell_server::test_support::grpc::open_shell_server::{OpenShell, OpenShellServer};
@@ -34,6 +37,9 @@ enum Scenario {
     EarlyExit,
     ErrorAfterExit,
     ErrorAfterInput,
+    TerminalOutput {
+        expect_keyboard_input: bool,
+    },
     /// The gateway's readiness gate rejects the first interactive attempt,
     /// then the edge proxy answers the routed resend as unavailable.
     ReadinessThenRoutedUnavailable,
@@ -48,6 +54,7 @@ struct Calls {
     unary: usize,
     interactive: usize,
     starts: Vec<proto::ExecSandboxRequest>,
+    terminal_unary_tty: Option<bool>,
     input_bytes: usize,
 }
 
@@ -63,6 +70,54 @@ fn stdout(data: impl Into<Vec<u8>>) -> proto::ExecSandboxEvent {
             proto::ExecSandboxStdout { data: data.into() },
         )),
     }
+}
+
+fn stderr(data: impl Into<Vec<u8>>) -> proto::ExecSandboxEvent {
+    proto::ExecSandboxEvent {
+        payload: Some(exec_sandbox_event::Payload::Stderr(
+            proto::ExecSandboxStderr { data: data.into() },
+        )),
+    }
+}
+
+const CLIPBOARD_PAYLOAD: &[u8] = b"b3BlbnNoZWxsLXRlc3Q=";
+const STDOUT_FRAMES: [&[u8]; 4] = [
+    b"stdout:\x1b[?1049h\x1b[31m",
+    b"\x1b]52;",
+    b"c;b3BlbnNoZWxsLXRlc3Q=\x07",
+    "雪\x1b[0m\x1b[?1049l\x1b]8;;https://example.invalid\x1b\\link\x1b]8;;\x1b\\".as_bytes(),
+];
+const STDERR_FRAMES: [&[u8]; 3] = [
+    b"\x1b]52;c;b3BlbnNoZWxsLXRlc3Q=\x1b",
+    b"\\",
+    "stderr:\x1b[2J\x1b[H☃".as_bytes(),
+];
+const STDOUT_VISIBLE: &[u8] = "stdout:\x1b[?1049h\x1b[31m雪\x1b[0m\x1b[?1049llink".as_bytes();
+const STDERR_VISIBLE: &[u8] = "stderr:\x1b[2J\x1b[H☃".as_bytes();
+const KEYBOARD_READY: &[u8] = b"keyboard-ready";
+const KEYBOARD_INPUT: &[u8] = b"q";
+const KEYBOARD_RECEIVED: &[u8] = b"keyboard-received";
+
+fn terminal_output_events() -> impl Iterator<Item = Result<proto::ExecSandboxEvent, Status>> {
+    let [
+        stdout_prefix,
+        stdout_osc_start,
+        stdout_osc_end,
+        stdout_suffix,
+    ] = STDOUT_FRAMES;
+    let [stderr_osc_start, stderr_osc_end, stderr_text] = STDERR_FRAMES;
+    // Start stderr's OSC while stdout is still holding its own selector.
+    [
+        stdout(stdout_prefix),
+        stdout(stdout_osc_start),
+        stderr(stderr_osc_start),
+        stderr(stderr_osc_end),
+        stdout(stdout_osc_end),
+        stdout(stdout_suffix),
+        stderr(stderr_text),
+    ]
+    .into_iter()
+    .map(Ok)
 }
 
 fn exit(code: i32) -> proto::ExecSandboxEvent {
@@ -89,7 +144,9 @@ impl MockGateway {
         else {
             panic!("first frame must start the command");
         };
-        assert!(!start.tty, "streaming pipes must not allocate a TTY");
+        if !matches!(self.scenario, Scenario::TerminalOutput { .. }) {
+            assert!(!start.tty, "streaming pipes must not allocate a TTY");
+        }
         assert!(start.stdin.is_empty(), "stdin must follow the start frame");
         self.calls.lock().unwrap().starts.push(start);
 
@@ -104,6 +161,25 @@ impl MockGateway {
             }
             Scenario::ReadinessThenRoutedUnavailable | Scenario::RewaitTransientLookup => {
                 let _ = output.send(Ok(exit(0))).await;
+                return;
+            }
+            Scenario::TerminalOutput {
+                expect_keyboard_input,
+            } => {
+                for event in terminal_output_events() {
+                    output.send(event).await.unwrap();
+                }
+                if expect_keyboard_input {
+                    output.send(Ok(stdout(KEYBOARD_READY))).await.unwrap();
+                    let Some(exec_sandbox_input::Payload::Stdin(keys)) =
+                        input.message().await.unwrap().unwrap().payload
+                    else {
+                        panic!("expected keyboard input");
+                    };
+                    assert_eq!(keys, KEYBOARD_INPUT);
+                    output.send(Ok(stdout(KEYBOARD_RECEIVED))).await.unwrap();
+                }
+                output.send(Ok(exit(0))).await.unwrap();
                 return;
             }
             Scenario::Echo | Scenario::ErrorAfterInput => {}
@@ -136,15 +212,7 @@ impl MockGateway {
         match self.scenario {
             Scenario::Echo => {
                 let _ = output.send(Ok(stdout(b"after-eof\n".to_vec()))).await;
-                let _ = output
-                    .send(Ok(proto::ExecSandboxEvent {
-                        payload: Some(exec_sandbox_event::Payload::Stderr(
-                            proto::ExecSandboxStderr {
-                                data: b"remote-stderr\n".to_vec(),
-                            },
-                        )),
-                    }))
-                    .await;
+                let _ = output.send(Ok(stderr(b"remote-stderr\n".as_slice()))).await;
                 let _ = output.send(Ok(exit(7))).await;
             }
             Scenario::ErrorAfterInput => {
@@ -206,9 +274,20 @@ impl OpenShell for MockGateway {
 
     async fn exec_sandbox(
         &self,
-        _: Request<proto::ExecSandboxRequest>,
+        request: Request<proto::ExecSandboxRequest>,
     ) -> Result<Response<EventStream>, Status> {
-        self.calls.lock().unwrap().unary += 1;
+        let mut calls = self.calls.lock().unwrap();
+        calls.unary += 1;
+        if matches!(
+            self.scenario,
+            Scenario::TerminalOutput {
+                expect_keyboard_input: false
+            }
+        ) {
+            calls.terminal_unary_tty = Some(request.into_inner().tty);
+            let events = terminal_output_events().chain(std::iter::once(Ok(exit(0))));
+            return Ok(Response::new(Box::pin(tokio_stream::iter(events))));
+        }
         Err(Status::unimplemented("test requires streaming exec"))
     }
 
@@ -308,7 +387,7 @@ impl TestGateway {
         }
     }
 
-    fn command(&self) -> Command {
+    fn base_command(&self) -> Command {
         // Run the same subprocess regression against an official CLI when
         // establishing that the unfixed version reports the wrong result.
         let baseline = std::env::var_os("OPENSHELL_STREAMING_TEST_BASELINE_CLI");
@@ -334,7 +413,6 @@ impl TestGateway {
             "30",
         ]);
         command
-            .args(["--no-tty", "--no-login-shell", "--", "test-command"])
             .env("XDG_CONFIG_HOME", self.config.path())
             .env(
                 "OPENSHELL_SYSTEM_GATEWAY_DIR",
@@ -348,6 +426,12 @@ impl TestGateway {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        command
+    }
+
+    fn command(&self) -> Command {
+        let mut command = self.base_command();
+        command.args(["--no-tty", "--no-login-shell", "--", "test-command"]);
         command
     }
 
@@ -368,6 +452,267 @@ async fn finish(child: Child) -> Output {
         .await
         .expect("CLI did not terminate before the deadline")
         .unwrap()
+}
+
+#[derive(Clone, Copy)]
+enum ExecStdin {
+    Closed,
+    OpenPipe,
+    Terminal,
+}
+
+#[derive(Clone, Copy)]
+enum TerminalOutputs {
+    Neither,
+    Stdout,
+    Stderr,
+    Both,
+}
+
+fn contains_bytes(bytes: &[u8], marker: &[u8]) -> bool {
+    bytes.windows(marker.len()).any(|window| window == marker)
+}
+
+// Model the clipboard action for the synthetic payload. The PTY is just a
+// byte recorder and has no connection to a terminal emulator or clipboard.
+fn would_set_clipboard(recording: &[u8]) -> bool {
+    const SET_CLIPBOARD: &[u8] = b"\x1b]52;c;";
+    recording
+        .windows(SET_CLIPBOARD.len())
+        .enumerate()
+        .filter(|(_, prefix)| *prefix == SET_CLIPBOARD)
+        .any(|(offset, _)| {
+            recording[offset + SET_CLIPBOARD.len()..]
+                .strip_prefix(CLIPBOARD_PAYLOAD)
+                .is_some_and(|rest| rest.starts_with(b"\x07") || rest.starts_with(b"\x1b\\"))
+        })
+}
+
+async fn record_terminal(master: File, send_keyboard_input: bool) -> Vec<u8> {
+    let mut master = tokio::fs::File::from_std(master);
+    let mut recording = Vec::new();
+    let mut keyboard_sent = false;
+    let mut buffer = [0; 256];
+    loop {
+        let count = match master.read(&mut buffer).await {
+            Ok(0) => break,
+            Ok(count) => count,
+            // Linux reports EIO when the last slave descriptor is closed.
+            Err(error) if error.raw_os_error() == Some(Errno::EIO as i32) => break,
+            Err(error) => panic!("read recording PTY: {error}"),
+        };
+        recording.extend_from_slice(&buffer[..count]);
+        if send_keyboard_input && !keyboard_sent && contains_bytes(&recording, KEYBOARD_READY) {
+            master.write_all(KEYBOARD_INPUT).await.unwrap();
+            master.flush().await.unwrap();
+            keyboard_sent = true;
+        }
+    }
+    recording
+}
+
+async fn check_terminal_output(
+    name: &str,
+    tty_flag: Option<&str>,
+    stdin: ExecStdin,
+    outputs: TerminalOutputs,
+    expected_tty: bool,
+    expected_streaming: bool,
+) {
+    let stdout_terminal = matches!(outputs, TerminalOutputs::Stdout | TerminalOutputs::Both);
+    let stderr_terminal = matches!(outputs, TerminalOutputs::Stderr | TerminalOutputs::Both);
+    let expect_keyboard_input = matches!(stdin, ExecStdin::Terminal) && expected_tty;
+    let gateway = TestGateway::start(Scenario::TerminalOutput {
+        expect_keyboard_input,
+    })
+    .await;
+    let mut command = gateway.base_command();
+    if let Some(tty_flag) = tty_flag {
+        command.arg(tty_flag);
+    }
+    command.args(["--no-login-shell", "--", "test-command"]);
+
+    let size = Winsize {
+        ws_row: 24,
+        ws_col: 80,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    let pty = openpty(Some(&size), None).unwrap();
+    let slave = File::from(pty.slave);
+    match stdin {
+        ExecStdin::Closed => command.stdin(Stdio::null()),
+        ExecStdin::OpenPipe => command.stdin(Stdio::piped()),
+        ExecStdin::Terminal => command.stdin(Stdio::from(slave.try_clone().unwrap())),
+    };
+    if stdout_terminal {
+        command.stdout(Stdio::from(slave.try_clone().unwrap()));
+    }
+    if stderr_terminal {
+        command.stderr(Stdio::from(slave.try_clone().unwrap()));
+    }
+    let mut child = command.spawn().unwrap();
+    drop(command);
+    drop(slave);
+    // Holding this pipe open forces the streaming RPC without a local TTY.
+    let _held_open = child.stdin.take();
+    let record = async {
+        if stdout_terminal || stderr_terminal {
+            record_terminal(File::from(pty.master), expect_keyboard_input).await
+        } else {
+            Vec::new()
+        }
+    };
+    let (output, recording) = tokio::join!(finish(child), timeout(DEADLINE, record));
+    let recording = recording.expect("PTY recording did not finish before the deadline");
+    assert!(
+        output.status.success(),
+        "{name}: unexpected CLI status {}",
+        output.status
+    );
+    assert!(
+        !would_set_clipboard(&recording),
+        "{name}: simulated clipboard write"
+    );
+
+    let mut expected_recording = Vec::new();
+    for (on_terminal, visible, original, redirected) in [
+        (
+            stdout_terminal,
+            STDOUT_VISIBLE,
+            STDOUT_FRAMES.concat(),
+            output.stdout,
+        ),
+        (
+            stderr_terminal,
+            STDERR_VISIBLE,
+            STDERR_FRAMES.concat(),
+            output.stderr,
+        ),
+    ] {
+        // Feed each original fixture through the same recording model, so a
+        // malformed fixture cannot make omission of the filter pass.
+        assert!(would_set_clipboard(&original));
+        if on_terminal {
+            expected_recording.extend_from_slice(visible);
+            assert!(redirected.is_empty(), "{name}: duplicate redirected bytes");
+        } else {
+            assert_eq!(redirected, original, "{name}: redirected bytes changed");
+        }
+    }
+    if expect_keyboard_input {
+        expected_recording.extend_from_slice(KEYBOARD_READY);
+        expected_recording.extend_from_slice(KEYBOARD_RECEIVED);
+    }
+    assert_eq!(
+        recording, expected_recording,
+        "{name}: display bytes changed"
+    );
+
+    let calls = gateway.calls.lock().unwrap();
+    if expected_streaming {
+        assert_eq!(calls.unary, 0, "{name}: expected the interactive RPC");
+        assert_eq!(
+            calls.starts.len(),
+            1,
+            "{name}: expected one streaming start"
+        );
+        assert_eq!(
+            calls.starts[0].tty, expected_tty,
+            "{name}: incorrect remote TTY mode"
+        );
+    } else {
+        assert_eq!(calls.unary, 1, "{name}: expected one single-request RPC");
+        assert!(
+            calls.starts.is_empty(),
+            "{name}: unexpected streaming start"
+        );
+        assert_eq!(
+            calls.terminal_unary_tty,
+            Some(expected_tty),
+            "{name}: incorrect remote TTY mode"
+        );
+    }
+}
+
+#[tokio::test]
+async fn sandbox_exec_filters_terminal_output_per_destination() {
+    check_terminal_output(
+        "auto mode with a terminal on stdout",
+        None,
+        ExecStdin::Closed,
+        TerminalOutputs::Stdout,
+        false,
+        false,
+    )
+    .await;
+    check_terminal_output(
+        "auto mode with a terminal on stderr",
+        None,
+        ExecStdin::Closed,
+        TerminalOutputs::Stderr,
+        false,
+        false,
+    )
+    .await;
+    check_terminal_output(
+        "forced non-TTY mode with terminal output",
+        Some("--no-tty"),
+        ExecStdin::Terminal,
+        TerminalOutputs::Both,
+        false,
+        false,
+    )
+    .await;
+    check_terminal_output(
+        "forced TTY mode with terminal output",
+        Some("--tty"),
+        ExecStdin::Closed,
+        TerminalOutputs::Both,
+        true,
+        false,
+    )
+    .await;
+    check_terminal_output(
+        "forced TTY mode with redirected output",
+        Some("--tty"),
+        ExecStdin::Closed,
+        TerminalOutputs::Neither,
+        true,
+        false,
+    )
+    .await;
+    check_terminal_output(
+        "streaming pipe input with only stderr on a terminal",
+        Some("--no-tty"),
+        ExecStdin::OpenPipe,
+        TerminalOutputs::Stderr,
+        false,
+        true,
+    )
+    .await;
+    check_terminal_output(
+        "streaming pipe input with redirected output",
+        Some("--no-tty"),
+        ExecStdin::OpenPipe,
+        TerminalOutputs::Neither,
+        false,
+        true,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn interactive_exec_preserves_rendering_and_keyboard_input() {
+    check_terminal_output(
+        "automatic TTY mode with both streams on one terminal",
+        None,
+        ExecStdin::Terminal,
+        TerminalOutputs::Both,
+        true,
+        true,
+    )
+    .await;
 }
 
 async fn send_input(child: &mut Child, input: &[u8]) {

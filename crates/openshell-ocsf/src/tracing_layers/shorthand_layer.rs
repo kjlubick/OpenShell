@@ -3,6 +3,7 @@
 
 //! Tracing layer that writes OCSF shorthand to a writer.
 
+use std::borrow::Cow;
 use std::io::Write;
 use std::sync::Mutex;
 
@@ -25,6 +26,7 @@ pub struct OcsfShorthandLayer<W: Write + Send + 'static> {
     writer: Mutex<W>,
     /// Whether to include non-OCSF events in the output.
     include_non_ocsf: bool,
+    display_text: Option<fn(&str) -> Cow<'_, str>>,
 }
 
 impl<W: Write + Send + 'static> OcsfShorthandLayer<W> {
@@ -34,6 +36,7 @@ impl<W: Write + Send + 'static> OcsfShorthandLayer<W> {
         Self {
             writer: Mutex::new(writer),
             include_non_ocsf: true,
+            display_text: None,
         }
     }
 
@@ -41,6 +44,13 @@ impl<W: Write + Send + 'static> OcsfShorthandLayer<W> {
     #[must_use]
     pub fn with_non_ocsf(mut self, include: bool) -> Self {
         self.include_non_ocsf = include;
+        self
+    }
+
+    /// Render human-readable text before writing to an operator console.
+    #[must_use]
+    pub fn with_display_text(mut self, render: fn(&str) -> Cow<'_, str>) -> Self {
+        self.display_text = Some(render);
         self
     }
 }
@@ -60,7 +70,8 @@ where
             if let Some(ocsf_event) = clone_current_event() {
                 let line = ocsf_event.format_shorthand();
                 if let Ok(mut w) = self.writer.lock() {
-                    let _ = write_record(&mut *w, format!("{ts:.3} OCSF {line}"));
+                    let _ =
+                        write_record(&mut *w, format!("{ts:.3} OCSF {line}"), self.display_text);
                 }
             }
         } else if self.include_non_ocsf {
@@ -71,7 +82,11 @@ where
             let mut message = String::new();
             event.record(&mut MessageVisitor(&mut message));
             if let Ok(mut w) = self.writer.lock() {
-                let _ = write_record(&mut *w, format!("{ts:.3} {level} {target}: {message}"));
+                let _ = write_record(
+                    &mut *w,
+                    format!("{ts:.3} {level} {target}: {message}"),
+                    self.display_text,
+                );
             }
         }
     }
@@ -79,8 +94,16 @@ where
 
 /// Preserve one physical line for the entire rendered record, including its
 /// target and any event fields. JSON serialization handles its own escaping.
-fn write_record(writer: &mut impl Write, mut line: String) -> std::io::Result<()> {
-    if line.contains(['\r', '\n']) {
+fn write_record(
+    writer: &mut impl Write,
+    mut line: String,
+    display_text: Option<fn(&str) -> Cow<'_, str>>,
+) -> std::io::Result<()> {
+    if let Some(render) = display_text {
+        if let Cow::Owned(rendered) = render(&line) {
+            line = rendered;
+        }
+    } else if line.contains(['\r', '\n']) {
         line = line.replace('\r', "\\r").replace('\n', "\\n");
     }
     line.push('\n');

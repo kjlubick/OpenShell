@@ -25,7 +25,7 @@ use openshell_core::auth::EdgeAuthInterceptor;
 use openshell_core::metadata::{ObjectId, ObjectLabels, ObjectName, ObjectWorkspace};
 use openshell_core::proto::open_shell_client::OpenShellClient;
 use openshell_core::proto::{SandboxPhase, SandboxRestartPolicy};
-use openshell_core::ssh_handoff::{SshCleanup, SshTarget};
+use openshell_core::ssh_handoff::{SshCleanup, SshTarget, run_ssh_with_terminal_output};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use tokio::sync::mpsc;
@@ -980,8 +980,7 @@ async fn fetch_sandbox_detail(app: &mut App) {
 
 /// Suspend the TUI, launch an interactive SSH shell to the sandbox, resume on exit.
 ///
-/// This replicates the `openshell sandbox connect` flow but uses `Command::status()`
-/// instead of `exec()` so the TUI process survives.
+/// Run OpenSSH as a child so the TUI process can resume after the session.
 async fn handle_shell_connect(
     app: &mut App,
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
@@ -1072,11 +1071,10 @@ async fn run_sandbox_ssh(
             if let Some(warning) = &unverified_warning {
                 eprintln!("{warning}");
             }
-            tokio::process::Command::from(command)
-                .kill_on_drop(true)
-                .status()
-                .await
-                .into_diagnostic()
+            run_ssh_with_terminal_output(command, async |child| {
+                child.wait().await.into_diagnostic()
+            })
+            .await
         })
         .await;
     app.status_text = match result {

@@ -7,6 +7,7 @@ use std::io::{self, Write};
 use std::process::{Command, ExitStatus, Stdio};
 use std::time::Duration;
 
+use super::diagnostic::SshDiagnostic;
 use miette::Diagnostic;
 use openshell_core::upload::{
     ACK_INTERVAL_BYTES, DESTINATION_CHANGED_EXIT_CODE, UploadPlan, WINDOW_BYTES,
@@ -15,14 +16,13 @@ use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::process::{Child, Command as TokioCommand};
 use tokio::sync::{mpsc, watch};
-use tokio::task::{AbortHandle, JoinHandle};
+use tokio::task::AbortHandle;
 
 const NEGOTIATION_TIMEOUT: Duration = Duration::from_secs(10);
 const CHILD_EXIT_TIMEOUT: Duration = Duration::from_secs(5);
 const CHUNK_BYTES: usize = 64 * 1024;
 // A larger chunk could wait forever for credit the supervisor never reports.
 const _: () = assert!(CHUNK_BYTES as u64 <= WINDOW_BYTES - ACK_INTERVAL_BYTES);
-const MAX_DIAGNOSTIC_BYTES: usize = 16 * 1024;
 /// The producer can hold at most two chunks in addition to its current buffer
 /// and the chunk held by the sender. It cannot build an entire archive in RAM.
 const PRODUCER_QUEUE_CHUNKS: usize = 2;
@@ -137,8 +137,7 @@ where
     let stdout = child.stdout.take().expect("piped SSH stdout");
     let stderr = child.stderr.take().expect("piped SSH stderr");
     let mut child = ChildGuard(Some(child));
-    let diagnostics = tokio::spawn(read_diagnostic(stderr));
-    let _diagnostics = AbortOnDrop(diagnostics.abort_handle());
+    let diagnostics = SshDiagnostic::capture(stderr);
 
     let transfer = match transfer(stdout, &mut stdin, plan, producer).await {
         Ok(sent) => Ok(sent),
@@ -147,10 +146,9 @@ where
             let _ = child.finish(true).await;
             drop(stdin);
             return Err(match error {
-                UploadError::Transport(message) => UploadError::Transport(format!(
-                    "{message}: {}",
-                    finish_diagnostic(diagnostics).await
-                )),
+                UploadError::Transport(message) => {
+                    UploadError::Transport(format!("{message}: {}", diagnostics.finish().await))
+                }
                 error => error,
             });
         }
@@ -163,7 +161,7 @@ where
         ));
     };
     let status = status.map_err(|error| UploadError::Transport(error.to_string()))?;
-    let diagnostic = finish_diagnostic(diagnostics).await;
+    let diagnostic = diagnostics.finish().await;
     match status.code() {
         Some(0) => match transfer {
             Ok(sent) if sent.acknowledged == sent.bytes => Ok(()),
@@ -193,34 +191,6 @@ where
             "extraction exited with status {code}: {diagnostic}"
         ))),
     }
-}
-
-/// The tail of SSH stderr, which includes extraction output.
-async fn finish_diagnostic(task: JoinHandle<String>) -> String {
-    tokio::time::timeout(CHILD_EXIT_TIMEOUT, task)
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .unwrap_or_default()
-        .trim()
-        .to_string()
-}
-
-async fn read_diagnostic<R: AsyncRead + Unpin>(mut reader: R) -> String {
-    let mut diagnostic = Vec::new();
-    let mut chunk = [0; 4096];
-    loop {
-        match reader.read(&mut chunk).await {
-            Ok(0) | Err(_) => break,
-            Ok(bytes) => {
-                diagnostic.extend_from_slice(&chunk[..bytes]);
-                if diagnostic.len() > MAX_DIAGNOSTIC_BYTES {
-                    diagnostic.drain(..diagnostic.len() - MAX_DIAGNOSTIC_BYTES);
-                }
-            }
-        }
-    }
-    String::from_utf8_lossy(&diagnostic).into_owned()
 }
 
 enum ProducerEvent {
@@ -392,6 +362,7 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use tokio::io::{AsyncBufReadExt, BufReader, DuplexStream, ReadHalf, WriteHalf};
+    use tokio::task::JoinHandle;
 
     #[allow(clippy::cast_possible_truncation)]
     const WINDOW: usize = WINDOW_BYTES as usize;

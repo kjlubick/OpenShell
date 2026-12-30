@@ -8,6 +8,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
+use openshell_core::terminal::{escape_compact_json, escape_text};
 use openshell_ocsf::{OcsfJsonlLayer, OcsfShorthandLayer};
 use tracing::Subscriber;
 use tracing_appender::non_blocking::{NonBlockingBuilder, WorkerGuard};
@@ -53,10 +54,11 @@ where
     // veto an explicitly enabled JSON record in another destination.
     let layers: Vec<Box<dyn Layer<S> + Send + Sync>> = vec![
         OcsfShorthandLayer::new(console.clone())
+            .with_display_text(escape_text)
             .with_filter(console_filter)
             .boxed(),
         OcsfJsonlLayer::new(console)
-            .with_console_format()
+            .with_console_json_renderer(escape_compact_json)
             .with_enabled_flag(enabled)
             .with_filter(LevelFilter::INFO)
             .boxed(),
@@ -164,14 +166,16 @@ mod tests {
         );
         assert!(file_available);
         let subscriber = tracing_subscriber::registry().with(layers);
-        let event = NetworkActivityBuilder::new(&context())
-            .dst_endpoint(openshell_ocsf::Endpoint::from_domain("example.com", 443))
+        let event = openshell_ocsf::ConfigStateChangeBuilder::new(&context())
+            .message("console proof \x1b]52;c;YQ==\x07\u{009d}52;c;YQ==\u{009c}\u{202e}")
             .build();
         let expected = event.to_json().unwrap();
         tracing::subscriber::with_default(subscriber, || ocsf_emit!(event));
         drop(guards);
         let output = String::from_utf8(output.lock().unwrap().clone()).unwrap();
-        assert!(output.lines().any(|line| line.contains(" OCSF ")));
+        let shorthand = output.lines().find(|line| line.contains(" OCSF ")).unwrap();
+        assert!(shorthand.contains(r"console proof \u{1b}]52;c;YQ==\u{7}\u{202e}"));
+        assert!(!output.contains(['\x1b', '\x07', '\u{009d}', '\u{009c}', '\u{202e}']));
         let (_, json) = output
             .lines()
             .find_map(|line| line.split_once(" OCSF-JSON "))
@@ -193,6 +197,7 @@ mod tests {
             .unwrap();
         assert_eq!(path.extension().unwrap(), "jsonl");
         let file = std::fs::read_to_string(path).unwrap();
+        assert!(file.contains('\u{009d}'));
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(file.trim()).unwrap(),
             expected

@@ -3,12 +3,14 @@
 
 //! SSH connection and proxy utilities.
 
+mod diagnostic;
 mod upload;
 
 use crate::color::Colorize;
 use crate::tls::{
     GrpcClient, TlsOptions, grpc_client, owner_replica, retry_unrouted, routed_to, with_owner_hint,
 };
+use diagnostic::SshDiagnostic;
 use miette::{IntoDiagnostic, Report, Result, WrapErr};
 #[cfg(unix)]
 use nix::sys::signal::Signal;
@@ -22,11 +24,13 @@ use openshell_core::proto::{
 };
 use openshell_core::ssh_handoff::{
     PreparedProxy, RelayAuthorization, SshAdmissionError, SshCleanup, SshTarget,
+    run_ssh_with_terminal_output,
 };
 use openshell_core::ssh_host_key::{
     HostKeyCheck, HostKeyExpectation, HostKeyGate, KnownHostsPin, SandboxSshTarget,
     host_key_alias as host_alias, permit_unverified,
 };
+use openshell_core::terminal::escape_text;
 use openshell_core::upload::{
     DestinationKind as UploadDestinationKind, ExpectedDestination, UploadPlan,
 };
@@ -197,20 +201,19 @@ async fn wait_for_ssh(command: Command) -> Result<i32> {
     } else {
         None
     };
-    let mut child = TokioCommand::from(command)
-        .kill_on_drop(true)
-        .spawn()
-        .into_diagnostic()?;
-    #[cfg(unix)]
-    if let Some(signals) = signals.as_mut() {
-        loop {
-            tokio::select! {
-                status = child.wait() => return Ok(process_exit_code(status.into_diagnostic()?)),
-                _ = signals.recv() => {}
+    run_ssh_with_terminal_output(command, async |child| {
+        #[cfg(unix)]
+        if let Some(signals) = signals.as_mut() {
+            loop {
+                tokio::select! {
+                    status = child.wait() => return Ok(process_exit_code(status.into_diagnostic()?)),
+                    _ = signals.recv() => {}
+                }
             }
         }
-    }
-    Ok(process_exit_code(child.wait().await.into_diagnostic()?))
+        Ok(process_exit_code(child.wait().await.into_diagnostic()?))
+    })
+    .await
 }
 
 fn main_attach_command(proxy: &PreparedProxy, main_terminal: bool) -> Command {
@@ -335,24 +338,21 @@ async fn run_main_attach_supervised(
     #[cfg(not(unix))]
     let _ = cancellation;
 
-    let mut command = TokioCommand::from(command);
-    command.kill_on_drop(true);
-
-    let mut child = command.spawn().into_diagnostic()?;
-
-    #[cfg(unix)]
-    {
-        tokio::select! {
-            biased;
-            status = child.wait() => Ok(process_exit_code(status.into_diagnostic()?)),
-            signal = cancellation.signals.recv() => terminate_and_reap_child(&mut child, signal).await,
+    run_ssh_with_terminal_output(command, async |child| {
+        #[cfg(unix)]
+        {
+            tokio::select! {
+                biased;
+                status = child.wait() => Ok(process_exit_code(status.into_diagnostic()?)),
+                signal = cancellation.signals.recv() => terminate_and_reap_child(child, signal).await,
+            }
         }
-    }
-
-    #[cfg(not(unix))]
-    {
-        Ok(process_exit_code(child.wait().await.into_diagnostic()?))
-    }
+        #[cfg(not(unix))]
+        {
+            Ok(process_exit_code(child.wait().await.into_diagnostic()?))
+        }
+    })
+    .await
 }
 
 async fn await_before_recovery_deadline<F, T>(
@@ -1367,11 +1367,17 @@ fn validate_sandbox_source_path(workspace_root: &str, path: &str) -> Result<Stri
     } else {
         format!("{workspace_root}/{path}")
     };
-    let cleaned = lexical_clean_absolute_path(&candidate)
-        .ok_or_else(|| miette::miette!("sandbox source path is invalid (got '{path}')"))?;
+    let cleaned = lexical_clean_absolute_path(&candidate).ok_or_else(|| {
+        miette::miette!(
+            "sandbox source path is invalid (got '{}')",
+            escape_text(path)
+        )
+    })?;
     if !driver_mounts::path_is_or_under(Path::new(&cleaned), Path::new(workspace_root)) {
         return Err(miette::miette!(
-            "sandbox source path '{path}' is outside the sandbox workspace ({workspace_root})"
+            "sandbox source path '{}' is outside the sandbox workspace ({})",
+            escape_text(path),
+            escape_text(workspace_root)
         ));
     }
     Ok(cleaned)
@@ -1407,26 +1413,40 @@ async fn resolve_sandbox_source_path(
     let resolve_cmd = resolve_probe_command(sandbox_path);
     let output = ssh_run_capture_stdout(session, &resolve_cmd)
         .await
-        .wrap_err_with(|| format!("failed to resolve sandbox source path '{sandbox_path}'"))?;
-    let (workspace_root, resolved) = output.split_once('\n').ok_or_else(|| {
-        miette::miette!("unexpected response while resolving sandbox source path '{sandbox_path}'")
-    })?;
-    if resolved.contains('\n') {
-        return Err(miette::miette!(
-            "unexpected response while resolving sandbox source path '{sandbox_path}'"
-        ));
-    }
+        .wrap_err_with(|| {
+            format!(
+                "failed to resolve sandbox source path '{}'",
+                escape_text(sandbox_path)
+            )
+        })?;
+    parse_resolved_sandbox_source_path(sandbox_path, &output)
+}
+
+fn parse_resolved_sandbox_source_path(sandbox_path: &str, output: &str) -> Result<String> {
+    let (workspace_root, resolved) = output
+        .split_once('\n')
+        .filter(|(_, resolved)| !resolved.contains('\n'))
+        .ok_or_else(|| {
+            miette::miette!(
+                "unexpected response while resolving sandbox source path '{}'",
+                escape_text(sandbox_path)
+            )
+        })?;
 
     let workspace_root = validate_discovered_workspace_root(workspace_root)?;
     validate_sandbox_source_path(&workspace_root, sandbox_path)?;
     if resolved.is_empty() {
         return Err(miette::miette!(
-            "sandbox source path '{sandbox_path}' does not exist"
+            "sandbox source path '{}' does not exist",
+            escape_text(sandbox_path)
         ));
     }
     if !driver_mounts::path_is_or_under(Path::new(resolved), Path::new(&workspace_root)) {
         return Err(miette::miette!(
-            "sandbox source path '{sandbox_path}' resolves to '{resolved}', outside the sandbox workspace ({workspace_root})"
+            "sandbox source path '{}' resolves to '{}', outside the sandbox workspace ({})",
+            escape_text(sandbox_path),
+            escape_text(resolved),
+            escape_text(&workspace_root)
         ));
     }
     Ok(resolved.to_string())
@@ -1628,8 +1648,8 @@ fn file_list_archive_prefix(local_path: &Path) -> Option<PathBuf> {
 /// Run a small command on the sandbox over SSH and capture its stdout.
 ///
 /// Used by the download flow to probe whether the source path is a regular
-/// file or a directory before streaming the tar archive. Stderr is inherited
-/// so the user still sees any diagnostic output from ssh itself.
+/// file or a directory before streaming the tar archive. Capture stderr too so
+/// probe diagnostics cannot go straight to the local terminal.
 async fn ssh_run_capture_stdout(session: &SshSessionConfig, command: &str) -> Result<String> {
     let proxy = session.prepare().await?;
     let ssh = ssh_base_command(proxy.command());
@@ -1644,7 +1664,7 @@ async fn run_ssh_probe(mut ssh: Command, command: &str) -> Result<String> {
         .arg(command)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::inherit());
+        .stderr(Stdio::piped());
     let output = TokioCommand::from(ssh)
         .kill_on_drop(true)
         .output()
@@ -1677,7 +1697,8 @@ fn validate_discovered_workspace_root(root: &str) -> Result<String> {
     }
     if cleaned != root {
         return Err(miette::miette!(
-            "remote workspace '{root}' is not a canonical absolute path"
+            "remote workspace '{}' is not a canonical absolute path",
+            escape_text(root)
         ));
     }
     Ok(cleaned)
@@ -1711,10 +1732,13 @@ async fn probe_sandbox_source_kind(
         "dir" => Ok(SandboxSourceKind::Directory),
         "file" => Ok(SandboxSourceKind::File),
         "missing" => Err(miette::miette!(
-            "sandbox source path '{sandbox_path}' does not exist"
+            "sandbox source path '{}' does not exist",
+            escape_text(sandbox_path)
         )),
         other => Err(miette::miette!(
-            "unexpected probe output for sandbox source path '{sandbox_path}': '{other}'"
+            "unexpected probe output for sandbox source path '{}': '{}'",
+            escape_text(sandbox_path),
+            escape_text(other)
         )),
     }
 }
@@ -1885,18 +1909,18 @@ async fn extract_ssh_tar(
         .arg("sandbox")
         .arg(tar_cmd)
         .stdin(Stdio::null())
-        .stderr(Stdio::inherit());
+        .stderr(Stdio::piped());
     let mut child = TokioCommand::from(ssh)
         .stdout(writer)
         .kill_on_drop(true)
         .spawn()
         .into_diagnostic()?;
+    let diagnostics = SshDiagnostic::capture(child.stderr.take().expect("piped SSH stderr"));
     let extract_into = extract_into.to_path_buf();
     let mut unpack = tokio::task::spawn_blocking(move || {
         tar::Archive::new(reader)
             .unpack(extract_into)
-            .into_diagnostic()
-            .wrap_err("failed to extract tar archive from sandbox")
+            .map_err(archive_unpack_error)
     });
 
     // The blocking tar reader can only stop when the SSH writer closes.
@@ -1920,11 +1944,25 @@ async fn extract_ssh_tar(
                 let _ = unpack.await;
             }
         }
-        result
+        (result, diagnostics)
     });
-    let result = worker.await.into_diagnostic()?;
+    let (result, diagnostics) = worker.await.into_diagnostic()?;
     drop(cancel);
+    let diagnostic = diagnostics.finish().await;
+    if !diagnostic.is_empty() {
+        eprintln!("SSH archive: {diagnostic}");
+    }
     result
+}
+
+fn archive_unpack_error(error: std::io::Error) -> Report {
+    // Tar errors can name entries controlled by the sandbox, including in their causes.
+    let source: &dyn std::error::Error = &error;
+    let details = std::iter::successors(Some(source), |cause| (*cause).source())
+        .map(|cause| escape_text(&cause.to_string()).into_owned())
+        .collect::<Vec<_>>()
+        .join(": ");
+    miette::miette!("failed to extract tar archive from sandbox: {details}")
 }
 
 /// Build the `tar cf - -C <parent> -- <basename>` command used to wrap a
@@ -1950,15 +1988,18 @@ async fn sandbox_sync_down_file(
     let dest_exists_as_dir = fs::symlink_metadata(Path::new(dest)).is_ok_and(|m| m.is_dir());
     let final_path = resolve_file_download_target(dest, basename, dest_exists_as_dir);
 
-    let staging_parent = final_path
-        .parent()
-        .ok_or_else(|| miette::miette!("destination '{}' has no parent directory", dest))?;
+    let staging_parent = final_path.parent().ok_or_else(|| {
+        miette::miette!(
+            "destination '{}' has no parent directory",
+            escape_text(dest)
+        )
+    })?;
     fs::create_dir_all(staging_parent)
         .into_diagnostic()
         .wrap_err_with(|| {
             format!(
                 "failed to create local destination directory '{}'",
-                staging_parent.display()
+                escape_text(&staging_parent.to_string_lossy())
             )
         })?;
 
@@ -1972,7 +2013,7 @@ async fn sandbox_sync_down_file(
     place_downloaded_file(staging.path(), basename, &final_path).wrap_err_with(|| {
         format!(
             "failed to place downloaded file at '{}'",
-            final_path.display()
+            escape_text(&final_path.to_string_lossy())
         )
     })?;
     Ok(())
@@ -1997,7 +2038,8 @@ fn place_downloaded_file(
         .wrap_err("downloaded archive did not contain the expected entry")?;
     if !staged_meta.is_file() {
         return Err(miette::miette!(
-            "downloaded entry '{source_basename}' is not a regular file"
+            "downloaded entry '{}' is not a regular file",
+            escape_text(source_basename)
         ));
     }
 
@@ -2006,13 +2048,18 @@ fn place_downloaded_file(
     {
         return Err(miette::miette!(
             "cannot overwrite directory '{}' with downloaded file",
-            final_path.display()
+            escape_text(&final_path.to_string_lossy())
         ));
     }
 
     fs::rename(&staged_file, final_path)
         .into_diagnostic()
-        .wrap_err_with(|| format!("failed to rename into '{}'", final_path.display()))?;
+        .wrap_err_with(|| {
+            format!(
+                "failed to rename into '{}'",
+                escape_text(&final_path.to_string_lossy())
+            )
+        })?;
     Ok(())
 }
 
@@ -2026,8 +2073,9 @@ async fn sandbox_sync_down_directory(
         && !existing.is_dir()
     {
         return Err(miette::miette!(
-            "cannot extract directory '{sandbox_path}' over non-directory destination '{}'",
-            dest_path.display()
+            "cannot extract directory '{}' over non-directory destination '{}'",
+            escape_text(sandbox_path),
+            escape_text(dest)
         ));
     }
     fs::create_dir_all(dest_path)
@@ -2035,7 +2083,7 @@ async fn sandbox_sync_down_directory(
         .wrap_err_with(|| {
             format!(
                 "failed to create local destination directory '{}'",
-                dest_path.display()
+                escape_text(dest)
             )
         })?;
 
@@ -2961,6 +3009,54 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn download_drains_archive_stderr_without_altering_tar_stdout() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("archive.tar");
+        let diagnostics = dir.path().join("stderr.txt");
+        let dest = dir.path().join("destination");
+        fs::create_dir(&dest).unwrap();
+        // Exceed pipe capacity before writing the archive to stdout.
+        fs::write(&diagnostics, vec![b' '; 256 * 1024]).unwrap();
+
+        let payload = b"\0\x1b[32marchive payload\xff";
+        let mut builder = tar::Builder::new(fs::File::create(&archive).unwrap());
+        let mut header = tar::Header::new_gnu();
+        header.set_mode(0o600);
+        header.set_size(payload.len() as u64);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, "payload", payload.as_slice())
+            .unwrap();
+        drop(builder.into_inner().unwrap());
+
+        let mut ssh = Command::new("sh");
+        ssh.args(["-c", "cat \"$1\" >&2 && cat \"$2\"", "ssh"])
+            .arg(diagnostics)
+            .arg(archive);
+        let cleanup = SshCleanup::default();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            extract_ssh_tar(ssh, String::new(), &dest, &cleanup),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(fs::read(dest.join("payload")).unwrap() == payload);
+    }
+
+    #[test]
+    fn archive_unpack_errors_escape_remote_entry_names() {
+        let error = std::io::Error::other("cannot unpack \u{1b}]52;c;b3BlbnNoZWxsLXRlc3Q=\u{7}");
+        let diagnostic = archive_unpack_error(error).to_string();
+        assert!(
+            diagnostic.contains(r"cannot unpack \u{1b}]52;c;b3BlbnNoZWxsLXRlc3Q=\u{7}"),
+            "the archive error should show the entry without terminal controls",
+        );
+        assert!(!diagnostic.chars().any(char::is_control));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn cancelled_download_reaps_ssh_while_the_tar_reader_is_blocked() {
         let dir = tempfile::tempdir().unwrap();
         let marker = dir.path().join("ssh.pid");
@@ -3773,6 +3869,33 @@ mod tests {
         assert_eq!(
             validate_sandbox_source_path(workspace_root, "./output/../file.txt").unwrap(),
             "/workspace/project/file.txt"
+        );
+    }
+
+    #[test]
+    fn resolve_probe_escapes_rejected_remote_paths_only_in_the_diagnostic() {
+        let filename = "artifact-\u{1b}]52;c;b3BlbnNoZWxsLXRlc3Q=\u{7}";
+        let outside = format!("/workspace/project\n/outside/{filename}");
+        let error = parse_resolved_sandbox_source_path("download", &outside).unwrap_err();
+        let diagnostic = error.to_string();
+        assert!(
+            diagnostic.contains("outside the sandbox workspace"),
+            "the resolved path should still be refused",
+        );
+        assert!(
+            diagnostic.contains(r"/outside/artifact-\u{1b}]52;c;b3BlbnNoZWxsLXRlc3Q=\u{7}"),
+            "the refused path should be visible without terminal controls",
+        );
+        assert!(
+            !diagnostic.chars().any(char::is_control),
+            "the diagnostic emitted a terminal control",
+        );
+
+        let inside = format!("/workspace/project/{filename}");
+        let response = format!("/workspace/project\n{inside}");
+        assert!(
+            parse_resolved_sandbox_source_path("download", &response).unwrap() == inside,
+            "the accepted path should retain its original bytes",
         );
     }
 

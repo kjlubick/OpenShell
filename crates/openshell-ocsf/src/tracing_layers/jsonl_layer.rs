@@ -3,6 +3,7 @@
 
 //! Tracing layer that writes OCSF JSONL or marked console records to a writer.
 
+use std::borrow::Cow;
 use std::io::Write;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -48,6 +49,7 @@ pub struct OcsfJsonlLayer<W: Write + Send + 'static> {
     writer: Mutex<W>,
     enabled: Option<Arc<AtomicBool>>,
     console_format: bool,
+    console_json_renderer: Option<fn(&str) -> Cow<'_, str>>,
 }
 
 impl<W: Write + Send + 'static> OcsfJsonlLayer<W> {
@@ -58,6 +60,7 @@ impl<W: Write + Send + 'static> OcsfJsonlLayer<W> {
             writer: Mutex::new(writer),
             enabled: None,
             console_format: false,
+            console_json_renderer: None,
         }
     }
 
@@ -78,6 +81,14 @@ impl<W: Write + Send + 'static> OcsfJsonlLayer<W> {
     #[must_use]
     pub fn with_console_format(mut self) -> Self {
         self.console_format = true;
+        self
+    }
+
+    /// Encode console JSON for human display while preserving its decoded values.
+    #[must_use]
+    pub fn with_console_json_renderer(mut self, render: fn(&str) -> Cow<'_, str>) -> Self {
+        self.console_format = true;
+        self.console_json_renderer = Some(render);
         self
     }
 }
@@ -113,7 +124,11 @@ where
             };
             let line = if self.console_format {
                 let ts = Timestamp::now();
-                format!("{ts:.3} OCSF-JSON {line}")
+                let json = line.strip_suffix('\n').unwrap_or(&line);
+                let text = self
+                    .console_json_renderer
+                    .map_or(Cow::Borrowed(json), |render| render(json));
+                format!("{ts:.3} OCSF-JSON {text}\n")
             } else {
                 line
             };

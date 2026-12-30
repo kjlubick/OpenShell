@@ -76,6 +76,7 @@ pub mod ssh_handoff;
 pub mod ssh_host_key;
 pub mod supervisor_logs;
 pub mod telemetry;
+pub mod terminal;
 pub mod time;
 pub mod token_endpoint;
 pub mod token_grant_failure;

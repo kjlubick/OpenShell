@@ -373,6 +373,13 @@ Run `exit` or press `Ctrl-D` to close this separate shell.
 
 OpenShell allocates a TTY automatically when both stdin and stdout are terminals. Force the behavior with `--tty` or disable it with `--no-tty`.
 
+When `sandbox exec` or a sandbox SSH attachment writes to a local UTF-8
+terminal, OpenShell filters sandbox clipboard requests and terminal title and
+working-directory updates. Hyperlink labels stay visible as plain text. The
+filter also blocks terminal macros and recognized desktop notification
+commands. Standard styling and cursor controls still work. Redirected stdout
+and stderr preserve the original bytes in either TTY mode.
+
 | Flag              | Purpose                                                  |
 | ----------------- | -------------------------------------------------------- |
 | `-n`, `--name`    | Sandbox to target.                                       |
