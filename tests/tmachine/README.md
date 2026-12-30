@@ -156,7 +156,7 @@ The module wraps `lib.<system>.tmachine`, which you can also use directly:
 | `bases` | Core's base environments (`ubuntu`, `fedora`, `ubuntu-docker-rootful`, `ubuntu-k3s`, `fedora-podman-rootful`, `fedora-podman-rootless`) |
 | `features` | Core's features, by name |
 | `tmachineLib` | The helpers features use for their files and images (see "Adding a feature") |
-| `mkEnvironment { name, base, features ? [], install ? null }` | An environment: a base plus features, and an optional install hook |
+| `mkEnvironment { name, base, features ? [], images ? [], install ? null }` | An environment: a base, features, images and an optional install hook |
 | `mkTmachine { environments, installers, testsuites, envsAttr ? "tmachine-envs" }` | The config and the wrappers: `tmachine`, `testRunner` (without toolchains), `mkTestRunner`, and `environments`, the disks by name |
 | `installers`, `testsuites` | Core's installers (such as `binaries`, `none`, the k3s ones) and testsuites (`shell`, `boot`), by name |
 | `ansible` | Core's Ansible tree, for playbooks: `"${ansible}/playbooks/<playbook>.yaml"` |
@@ -172,6 +172,19 @@ Expose its environments as `legacyPackages.<system>.tmachine-envs` (or the `envs
 The wrapper keeps a temporary Nix GC root for the selected environment through installation and the session. If you supply `--environment-dir`, keep its files available yourself.
 
 Environment and feature install hooks may share an input or variable name only when they declare the same value.
+
+The Docker, Podman and K3s bases include `e2e-python`. Environments and
+features can add [sandbox workloads](../workload/README.md) through `images`:
+
+```nix
+images = [ (tmachineLib.workload "e2e-mcp-conformance") ];
+```
+
+The installer loads the host-built archives into Docker, the gateway user's
+Podman store, or K3s containerd and sets the test image overrides. Files with
+`path` and `src` still go on the inputs disk.
+An installer with playbooks receives the declared archives and overrides.
+The `none` installer runs fixture hooks without resolving workload archives.
 
 ## Add a base
 
@@ -214,7 +227,7 @@ Implementation fields go beside `name` for universal features or inside the sele
 | Field | What it adds |
 |---|---|
 | `files`, `dirs`, `symlinks`, `units`, `nativeBuildInputs`, `extraBuild` | A file layer on any runtime. Each file needs exactly one of `src` or `content` (use `content = "";` for an empty file). `extraBuild` generates files at build time. |
-| `images` | `[ { path; src; zstd ? false; } ]` on the environment's inputs disk. Use relative destinations without empty, `.` or `..` components. |
+| `images` | A list of `tmachineLib.workload "name"` entries and/or `{ path; src; zstd ? false; }` files for the inputs disk. Use relative destinations without empty, `.` or `..` components. |
 | `container` | `{ name; image; ready; ports; env; volumes; args; }`: a Podman Quadlet container (rootful or rootless) or a Docker unit running `docker run`. `image` comes from `tmachineLib.image` and goes on the inputs disk; `ready` is a host command that succeeds once it's usable, which `tmachine-ready.target` waits for |
 | `driverSettings` | Requires a feature name matching `^[a-z0-9][a-z0-9-]*$`. Gateway settings for the environment's compute driver, written under `[openshell.drivers.<docker\|podman>]` |
 | `namespace`, `manifests` | k3s only. `manifests` go in k3s's auto-apply directory, after a Namespace object for `namespace` if given; fill in values such as the image with `pkgs.replaceVars` (see Keycloak) |
@@ -229,13 +242,15 @@ Implementation fields go beside `name` for universal features or inside the sele
    - Use only `tmachineLib`, so the feature works from another repository as is. Run `git add` on new files so Nix flakes can see them.
 2. Core builds `ubuntu-k3s-<feature>` for each feature automatically. Reference the environment in `tests/suites/ci-matrix.yaml`.
 
-On `ubuntu-k3s`, `additional-ca`, `ipv6`, `keycloak`, `mcp-conformance`, `oidc` and `otlp` are features. PostgreSQL, OpenBao, SPIRE, the corporate proxy and the content guard are still set up with Ansible at install time (`ansible/playbooks/k3s-*.yaml` and the `k3s-*` installers). Installers stay for choices made at install time: TLS, HA, the Agent Sandbox release, things built from the commit under test.
+Use `ubuntu-k3s-postgres` for `k3s-ha`, `k3s-shared-supervisor-ha`, `k3s-spire-node-local` and `k3s-session-migration`. For IPv6 HA, use `ubuntu-k3s-ipv6-postgres`. The `postgres` feature waits for PostgreSQL before the installer runs. Ansible still sets up OpenBao, SPIRE, the corporate proxy and the content guard at install time.
+
+`ubuntu-k3s-regcred` supplies the image pull Secret for managed workspaces and naming upgrades. `ubuntu-k3s-app-listener-tls` supplies the wildcard TLS Secret and test CA for the app-listener and service-router installers. The generated key is test-only and available to anyone with access to the cached layer.
 
 `ubuntu-k3s-autoscaling` uses the same Kubernetes runtime as `ubuntu-k3s`.
 Pair it with `k3s-autoscaling` for the
 `destructive/kubernetes-autoscaling` suite. Its pinned offline inputs include
 the official KEDA and Prometheus charts and their images; the installer
-provisions the controllers, metric storage, and PostgreSQL before OpenShell.
+provisions the controllers and metric storage after the `postgres` feature is ready.
 
 ## When a layer isn't enough
 

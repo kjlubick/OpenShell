@@ -35,6 +35,7 @@ use crate::telemetry::egress_emit;
 use futures::FutureExt;
 use miette::{IntoDiagnostic, Result, miette};
 use openshell_core::activity::{ActivitySender, try_record_activity};
+use openshell_core::endpoint_path::RouteMiss;
 use openshell_core::endpoint_status::{EndpointObservationSender, EndpointResult};
 use openshell_core::secrets::{self, SecretResolver};
 use openshell_ocsf::{
@@ -1762,35 +1763,39 @@ where
                 return Ok(());
             }
         };
-        let Some(config) = select_l7_config_for_path(configs, &route_target) else {
-            let reason = "no L7 endpoint path matched request";
-            let no_route = L7Decision::deny(reason, Vec::new());
-            correlation.reject_inspection(403, HttpOutcome::Denied, None);
-            emit_l7_request_log(
-                ctx,
-                &req.action,
-                &route_target,
-                "deny",
-                crate::l7::request_rule(&no_route, "l7")
-                    .with_policy_generation(engine.captured_generation()),
-                &no_route,
-                None,
-            );
-            crate::l7::rest::RestProvider::default()
-                .deny_with_redacted_target(
-                    &req,
-                    &ctx.policy_name,
-                    reason,
-                    client,
+        let is_websocket = crate::l7::rest::request_is_websocket_upgrade(&req.raw_header);
+        let config = match select_l7_config_for_request(configs, &route_target, is_websocket) {
+            Ok(config) => config,
+            Err(miss) => {
+                let reason = miss.reason();
+                let no_route = L7Decision::deny(reason, Vec::new());
+                correlation.reject_inspection(403, HttpOutcome::Denied, None);
+                emit_l7_request_log(
+                    ctx,
+                    &req.action,
+                    &route_target,
+                    "deny",
+                    crate::l7::request_rule(&no_route, "l7")
+                        .with_policy_generation(engine.captured_generation()),
+                    &no_route,
                     None,
-                    Some(
-                        crate::l7::rest::DenyResponseContext::from_l7_context(ctx)
-                            .with_request_id(correlation.request_id()),
-                    ),
-                )
-                .await
-                .map_err(&capture_error)?;
-            return Ok(());
+                );
+                crate::l7::rest::RestProvider::default()
+                    .deny_with_redacted_target(
+                        &req,
+                        &ctx.policy_name,
+                        reason,
+                        client,
+                        None,
+                        Some(
+                            crate::l7::rest::DenyResponseContext::from_l7_context(ctx)
+                                .with_request_id(correlation.request_id()),
+                        ),
+                    )
+                    .await
+                    .map_err(&capture_error)?;
+                return Ok(());
+            }
         };
         correlation.inspection(|timer| timer.select_inspector(config.protocol));
         let observer = EndpointObserver::begin_captured(
@@ -1950,31 +1955,14 @@ where
             jsonrpc_info = Some(inspected);
         }
         let request_info = L7RequestInfo {
+            is_websocket,
             action: req.action.clone(),
             target: redacted_target.clone(),
             query_params: req.query_params.clone(),
             graphql: graphql_info.clone(),
             jsonrpc: jsonrpc_info.clone(),
         };
-        let websocket_request = crate::l7::rest::request_is_websocket_upgrade(&req.raw_header);
-        if config.protocol == L7Protocol::Websocket && !websocket_request {
-            let reason = "websocket endpoint requires a valid WebSocket upgrade request";
-            correlation.reject_inspection(403, HttpOutcome::Denied, None);
-            let deny_context = crate::l7::rest::DenyResponseContext::from_l7_context(ctx)
-                .with_request_id(correlation.request_id());
-            crate::l7::rest::RestProvider::default()
-                .deny_with_redacted_target(
-                    &req,
-                    &ctx.policy_name,
-                    reason,
-                    client,
-                    Some(&redacted_target),
-                    Some(deny_context),
-                )
-                .await
-                .map_err(&capture_error)?;
-            return Ok(());
-        }
+        let websocket_request = request_info.is_websocket;
 
         if config.protocol == L7Protocol::Rest
             && reject_ambiguous_rest_query(
@@ -2338,11 +2326,20 @@ where
     }
 }
 
-pub(crate) fn select_l7_config_for_path<'a>(
+/// Select by path after excluding WebSocket endpoints from ordinary HTTP.
+/// Upgrades retain path precedence so a more specific inspector cannot be bypassed.
+pub(crate) fn select_l7_config_for_request<'a>(
     configs: &'a [L7EndpointConfig],
     path: &str,
-) -> Option<&'a L7EndpointConfig> {
-    openshell_core::endpoint_path::select_most_specific(configs, path, |config| &config.path)
+    is_websocket: bool,
+) -> Result<&'a L7EndpointConfig, RouteMiss> {
+    openshell_core::endpoint_path::select_http_route(
+        configs,
+        path,
+        is_websocket,
+        |config| &config.path,
+        |config| config.protocol == L7Protocol::Websocket,
+    )
 }
 
 /// Firewall rule naming the connection's policy for an L7 record that no
@@ -2864,15 +2861,16 @@ where
         };
 
         let request_info = L7RequestInfo {
+            is_websocket: crate::l7::rest::request_is_websocket_upgrade(&req.raw_header),
             action: req.action.clone(),
             target: redacted_target.clone(),
             query_params: req.query_params.clone(),
             graphql: None,
             jsonrpc: None,
         };
-        let websocket_request = crate::l7::rest::request_is_websocket_upgrade(&req.raw_header);
+        let websocket_request = request_info.is_websocket;
         if config.protocol == L7Protocol::Websocket && !websocket_request {
-            let reason = "websocket endpoint requires a valid WebSocket upgrade request";
+            let reason = RouteMiss::WebSocketUpgradeRequired.reason();
             correlation.reject_inspection(403, HttpOutcome::Denied, None);
             provider
                 .deny_with_redacted_target(
@@ -3530,6 +3528,7 @@ where
         };
 
         let request_info = L7RequestInfo {
+            is_websocket: crate::l7::rest::request_is_websocket_upgrade(&req.raw_header),
             action: req.action.clone(),
             target: redacted_target.clone(),
             query_params: req.query_params.clone(),
@@ -3922,6 +3921,7 @@ where
         };
 
         let request_info = L7RequestInfo {
+            is_websocket: crate::l7::rest::request_is_websocket_upgrade(&req.raw_header),
             action: req.action.clone(),
             target: redacted_target.clone(),
             query_params: req.query_params.clone(),
@@ -4521,6 +4521,7 @@ fn jsonrpc_request_for_call(
     call: &crate::l7::jsonrpc::JsonRpcCallInfo,
 ) -> L7RequestInfo {
     L7RequestInfo {
+        is_websocket: request.is_websocket,
         action: request.action.clone(),
         target: request.target.clone(),
         query_params: request.query_params.clone(),
@@ -7735,6 +7736,244 @@ network_policies:
             }
         }
         fixture.assert_requested_keys(&[service_key, identity_key]);
+    }
+
+    /// Deny rules through the relay.
+    ///
+    /// The engine tests in `opa.rs` assert the decision. These drive a request
+    /// through the relay and check what the client and the upstream each
+    /// received.
+    #[cfg(feature = "test-support")]
+    mod deny_rule_relay {
+        use super::*;
+
+        /// Broad access with one path prefix excluded.
+        const COMPLETE: &str = r#"
+network_policies:
+  rest_api:
+    name: rest_api
+    endpoints:
+      - host: api.example.test
+        port: 8080
+        protocol: rest
+        enforcement: enforce
+        access: full
+        deny_rules:
+          - method: "*"
+            path: "/admin/**"
+    binaries:
+      - { path: /usr/bin/curl }
+"#;
+
+        /// The same exclusion with `method` omitted. Validation rejects it, so
+        /// the engine case uses the unvalidated loader.
+        const INCOMPLETE: &str = r#"
+network_policies:
+  rest_api:
+    name: rest_api
+    endpoints:
+      - host: api.example.test
+        ports: [8080]
+        protocol: rest
+        enforcement: enforce
+        rules:
+          - allow: { method: "*", path: "**" }
+        deny_rules:
+          - path: "/admin/**"
+    binaries:
+      - { path: /usr/bin/curl }
+filesystem_policy: { include_workdir: true, read_only: [], read_write: [] }
+landlock: { compatibility: best_effort }
+process: { run_as_user: sandbox, run_as_group: sandbox }
+"#;
+
+        fn relay_context(
+            engine: &OpaEngine,
+        ) -> (L7EndpointConfig, TunnelPolicyEngine, L7EvalContext) {
+            let input = NetworkInput {
+                host: "api.example.test".into(),
+                port: 8080,
+                binary_path: PathBuf::from("/usr/bin/curl"),
+                binary_sha256: "unused".into(),
+                ancestors: vec![],
+                cmdline_paths: vec![],
+            };
+            let (endpoint_config, generation) = engine
+                .query_endpoint_config_with_generation(&input)
+                .expect("endpoint configuration");
+            let config =
+                crate::l7::parse_l7_config(&endpoint_config.expect("endpoint must be inspected"))
+                    .expect("parse endpoint configuration");
+            let tunnel_engine = engine
+                .clone_engine_for_tunnel(generation)
+                .expect("tunnel engine");
+            let ctx = L7EvalContext {
+                host: "api.example.test".into(),
+                port: 8080,
+                request_default_port: Some(8080),
+                policy_name: "rest_api".into(),
+                binary_path: "/usr/bin/curl".into(),
+                ancestors: vec![],
+                cmdline_paths: vec![],
+                ..Default::default()
+            };
+            (config, tunnel_engine, ctx)
+        }
+
+        /// A connected pair of real sockets, so each leg crosses the kernel.
+        async fn tcp_pair() -> (tokio::net::TcpStream, tokio::net::TcpStream) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind loopback");
+            let addr = listener.local_addr().expect("local address");
+            let (near, far) = tokio::join!(tokio::net::TcpStream::connect(addr), listener.accept());
+            (near.expect("connect"), far.expect("accept").0)
+        }
+
+        /// Returns `(what the client received, what the upstream received)`.
+        async fn exchange(engine: &OpaEngine, request: &str) -> (String, String) {
+            let (config, tunnel_engine, ctx) = relay_context(engine);
+            let (mut app, mut relay_client) = tcp_pair().await;
+            let (mut relay_upstream, mut upstream) = tcp_pair().await;
+            let relay = tokio::spawn(async move {
+                relay_with_inspection(
+                    &config,
+                    tunnel_engine,
+                    &mut relay_client,
+                    &mut relay_upstream,
+                    &ctx,
+                )
+                .await
+            });
+            app.write_all(request.as_bytes()).await.unwrap();
+
+            // Serve the upstream only once a request actually arrives there. A
+            // denied request never reaches it, so the read times out and the
+            // service's view stays empty.
+            let mut buffer = [0u8; 4096];
+            let seen = match tokio::time::timeout(
+                std::time::Duration::from_millis(500),
+                upstream.read(&mut buffer),
+            )
+            .await
+            {
+                Ok(Ok(n)) if n > 0 => {
+                    let seen = String::from_utf8_lossy(&buffer[..n]).into_owned();
+                    upstream
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                        )
+                        .await
+                        .unwrap();
+                    seen
+                }
+                _ => String::new(),
+            };
+
+            let mut buffer = [0u8; 4096];
+            let n = tokio::time::timeout(std::time::Duration::from_secs(2), app.read(&mut buffer))
+                .await
+                .expect("client must receive a response")
+                .expect("client read");
+            let response = String::from_utf8_lossy(&buffer[..n]).into_owned();
+            drop(app);
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), relay).await;
+            (response, seen)
+        }
+
+        const PUBLIC_GET: &str = "GET /public/index.html HTTP/1.1\r\nHost: api.example.test\r\nConnection: close\r\n\r\n";
+        const ADMIN_GET: &str =
+            "GET /admin/report HTTP/1.1\r\nHost: api.example.test\r\nConnection: close\r\n\r\n";
+        const ADMIN_POST: &str = "POST /admin/report HTTP/1.1\r\nHost: api.example.test\r\nContent-Length: 2\r\nConnection: close\r\n\r\nhi";
+
+        async fn assert_exclusion_holds(engine: &OpaEngine, label: &str) {
+            let (response, seen) = exchange(engine, PUBLIC_GET).await;
+            assert!(
+                response.starts_with("HTTP/1.1 200 OK"),
+                "{label}: the public route must remain accessible: {response}"
+            );
+            assert!(
+                seen.starts_with("GET /public/index.html"),
+                "{label}: the public request must reach the service: {seen:?}"
+            );
+
+            for (request, what) in [(ADMIN_GET, "excluded read"), (ADMIN_POST, "excluded write")] {
+                let (response, seen) = exchange(engine, request).await;
+                assert!(
+                    response.contains("403 Forbidden"),
+                    "{label}: the {what} must be denied: {response}"
+                );
+                assert!(
+                    seen.is_empty(),
+                    "{label}: the {what} must not reach the service: {seen:?}"
+                );
+            }
+        }
+
+        /// A complete exclusion.
+        #[tokio::test]
+        async fn complete_exclusion_covers_reads_and_writes() {
+            let engine =
+                OpaEngine::from_strings(TEST_POLICY, COMPLETE).expect("complete policy must load");
+            assert_exclusion_holds(&engine, "complete exclusion").await;
+        }
+
+        /// Validation rejects the rule, and the engine reads the absent matcher
+        /// as any method.
+        #[tokio::test]
+        async fn incomplete_exclusion_is_rejected_and_covers_every_method() {
+            let error = match OpaEngine::from_strings(TEST_POLICY, INCOMPLETE) {
+                Ok(_) => panic!("an incomplete deny rule must not load"),
+                Err(error) => format!("{error:?}"),
+            };
+            assert!(
+                error.contains("L7 policy validation failed"),
+                "load must fail on validation: {error}"
+            );
+
+            let engine = OpaEngine::from_strings_unvalidated(TEST_POLICY, INCOMPLETE)
+                .expect("unvalidated fixture loads");
+            assert_exclusion_holds(&engine, "incomplete exclusion").await;
+        }
+
+        /// The separator check reads an omitted matcher the way the deny itself
+        /// does.
+        #[tokio::test]
+        async fn incomplete_query_deny_still_checks_separators() {
+            for matcher in [r#"path: "/admin/**""#, "method: GET"] {
+                let policy = INCOMPLETE.replace(
+                    r#"path: "/admin/**""#,
+                    &format!("{matcher}\n            query: {{ action: delete }}"),
+                );
+                let engine = OpaEngine::from_strings_unvalidated(TEST_POLICY, &policy)
+                    .expect("unvalidated fixture loads");
+                for (query, allowed) in [
+                    ("action=keep", true),
+                    ("x=1%3Baction=delete", true),
+                    ("x=1&action=delete", false),
+                    ("x=1;action=delete", false),
+                ] {
+                    let request = format!(
+                        "GET /admin/x?{query} HTTP/1.1\r\nHost: api.example.test\r\nConnection: close\r\n\r\n"
+                    );
+                    let (response, seen) = exchange(&engine, &request).await;
+                    let status = if allowed {
+                        "HTTP/1.1 200"
+                    } else {
+                        "HTTP/1.1 403"
+                    };
+                    assert!(
+                        response.starts_with(status),
+                        "{matcher} {query}: {response}"
+                    );
+                    assert_eq!(
+                        seen.is_empty(),
+                        !allowed,
+                        "{matcher} {query}: upstream saw {seen:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[tokio::test]
@@ -11226,6 +11465,7 @@ network_policies:
             ..Default::default()
         };
         let request = L7RequestInfo {
+            is_websocket: true,
             action: "WEBSOCKET_TEXT".into(),
             target: "/ws".into(),
             query_params: std::collections::HashMap::new(),
@@ -11330,6 +11570,7 @@ network_policies:
             ..Default::default()
         };
         let request = L7RequestInfo {
+            is_websocket: false,
             action: "POST".into(),
             target: "/rpc".into(),
             query_params: std::collections::HashMap::new(),
@@ -11397,6 +11638,7 @@ network_policies:
             ..Default::default()
         };
         let batch = |body: &[u8]| L7RequestInfo {
+            is_websocket: false,
             action: "POST".into(),
             target: "/rpc".into(),
             query_params: std::collections::HashMap::new(),
@@ -11431,6 +11673,7 @@ network_policies:
     #[test]
     fn jsonrpc_batch_error_after_denial_fails_only_where_errors_propagate() {
         let request = L7RequestInfo {
+            is_websocket: false,
             action: "POST".into(),
             target: "/rpc".into(),
             query_params: std::collections::HashMap::new(),
@@ -11505,6 +11748,7 @@ network_policies:
             ..Default::default()
         };
         let mut request = L7RequestInfo {
+            is_websocket: false,
             action: "POST".into(),
             target: "/rpc".into(),
             query_params: std::collections::HashMap::new(),
@@ -11634,6 +11878,7 @@ network_policies:
             ..Default::default()
         };
         let mut request = L7RequestInfo {
+            is_websocket: false,
             action: "POST".into(),
             target: "/rpc".into(),
             query_params: std::collections::HashMap::new(),
@@ -11702,6 +11947,7 @@ network_policies:
             ..Default::default()
         };
         let mut request = L7RequestInfo {
+            is_websocket: false,
             action: "POST".into(),
             target: "/mcp".into(),
             query_params: std::collections::HashMap::new(),
@@ -11967,7 +12213,9 @@ network_policies:
         assert_eq!(configs.len(), 2);
         if denied {
             assert_eq!(
-                select_l7_config_for_path(&configs, path).unwrap().path,
+                select_l7_config_for_request(&configs, path, false)
+                    .unwrap()
+                    .path,
                 selector
             );
         }
@@ -13855,6 +14103,228 @@ network_policies:
     }
 
     #[tokio::test]
+    async fn unrouted_requests_say_whether_an_upgrade_was_missing() {
+        let data = r"
+network_policies:
+  api:
+    name: api
+    binaries: [{path: /usr/bin/python3}]
+    endpoints:
+      - {host: api.example.test, port: 8000, path: /ws, protocol: websocket, access: full, enforcement: enforce}
+      - {host: api.example.test, port: 8000, path: /api/**, protocol: rest, access: full, enforcement: enforce}
+";
+        let upgrade = "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n";
+        for (path, headers, reason) in [
+            (
+                "/ws",
+                "",
+                "websocket endpoint requires a valid WebSocket upgrade request",
+            ),
+            ("/other", "", "no L7 endpoint path matched request"),
+            ("/other", upgrade, "no L7 endpoint path matched request"),
+        ] {
+            let (configs, engine, ctx) =
+                two_endpoint_route_configs(data, "api.example.test", "api");
+            let request =
+                format!("GET {path} HTTP/1.1\r\nHost: api.example.test:8000\r\n{headers}\r\n");
+            let scenario =
+                run_upgrade_scenario(request.as_bytes(), b"", move |mut client, mut upstream| {
+                    tokio::spawn(async move {
+                        relay_with_route_selection(
+                            &configs,
+                            engine,
+                            &mut client,
+                            &mut upstream,
+                            &ctx,
+                        )
+                        .await
+                    })
+                })
+                .await;
+            assert!(
+                scenario.response.starts_with("HTTP/1.1 403"),
+                "{path}: {}",
+                scenario.response
+            );
+            assert!(scenario.body.contains(reason), "{path}: {}", scenario.body);
+            assert!(scenario.upstream_seen.is_empty(), "{path}");
+        }
+    }
+
+    /// A `GraphQL` endpoint for the whole host beside a narrower WebSocket
+    /// endpoint on `/graphql`, whose rules the test appends.
+    const GRAPHQL_FALLBACK_POLICY: &str = r"
+network_policies:
+  api:
+    name: api
+    binaries: [{path: /usr/bin/python3}]
+    endpoints:
+      - host: api.example.test
+        port: 8000
+        path: /**
+        protocol: graphql
+        enforcement: enforce
+        rules: [{allow: {operation_type: '*'}}]
+      - host: api.example.test
+        port: 8000
+        path: /graphql
+        protocol: websocket
+        enforcement: enforce
+";
+
+    #[tokio::test]
+    async fn graphql_http_fallback_ignores_missing_websocket_allows() {
+        for (deny, forwarded) in [
+            ("", true),
+            (
+                "        deny_rules: [{method: POST, path: /graphql}]\n",
+                false,
+            ),
+        ] {
+            let data = format!(
+                "{GRAPHQL_FALLBACK_POLICY}        rules: [{{allow: {{method: GET, path: /graphql}}}}]\n{deny}"
+            );
+            let (configs, engine, ctx) =
+                two_endpoint_route_configs(&data, "api.example.test", "api");
+            let body = r#"{"query":"query { viewer }"}"#;
+            let request = format!(
+                "POST /graphql HTTP/1.1\r\nHost: api.example.test:8000\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let scenario =
+                run_upgrade_scenario(request.as_bytes(), b"", move |mut client, mut upstream| {
+                    tokio::spawn(async move {
+                        relay_with_route_selection(
+                            &configs,
+                            engine,
+                            &mut client,
+                            &mut upstream,
+                            &ctx,
+                        )
+                        .await
+                    })
+                })
+                .await;
+            assert_eq!(
+                contains_bytes(&scenario.upstream_seen, body.as_bytes()),
+                forwarded,
+                "{}{}",
+                scenario.response,
+                scenario.body
+            );
+            assert_eq!(
+                scenario.response.starts_with("HTTP/1.1 403"),
+                !forwarded,
+                "{}",
+                scenario.response
+            );
+            if !forwarded {
+                assert!(scenario.upstream_seen.is_empty());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn graphql_websocket_messages_need_their_own_allow_beside_graphql_http() {
+        for (operation, forwarded) in [("query", true), ("mutation", false)] {
+            let data = format!(
+                "{GRAPHQL_FALLBACK_POLICY}        rules: [{{allow: {{method: GET, path: /graphql}}}}, {{allow: {{operation_type: query}}}}]\n"
+            );
+            let (configs, engine, ctx) =
+                two_endpoint_route_configs(&data, "api.example.test", "api");
+            let message = format!(
+                r#"{{"id":"1","type":"subscribe","payload":{{"query":"{operation} {{ viewer }}"}}}}"#
+            );
+            let scenario = run_upgrade_scenario(
+                b"GET /graphql HTTP/1.1\r\nHost: api.example.test:8000\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+                message.as_bytes(),
+                move |mut client, mut upstream| tokio::spawn(async move {
+                    relay_with_route_selection(&configs, engine, &mut client, &mut upstream, &ctx).await
+                }),
+            ).await;
+            assert!(
+                scenario.response.starts_with("HTTP/1.1 101"),
+                "{}",
+                scenario.response
+            );
+            let bytes = scenario.upstream_seen;
+            let start = bytes.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+            let mut frames = &bytes[start..];
+            if forwarded {
+                assert_eq!(read_text_frame(&mut frames).await.unwrap(), (true, message));
+            } else {
+                assert!(
+                    frames.is_empty() || frames[0] & 0xf == 8,
+                    "only a close frame is allowed"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn overlapping_websocket_uses_message_rules_after_upgrade() {
+        for allow_text in [false, true] {
+            let text_rule = if allow_text {
+                "- allow: {method: WEBSOCKET_TEXT, path: /x}"
+            } else {
+                ""
+            };
+            let data = format!(
+                r"
+network_policies:
+  api:
+    name: api
+    binaries: [{{path: /usr/bin/python3}}]
+    endpoints:
+      - host: api.example.test
+        port: 8000
+        path: /x
+        protocol: websocket
+        enforcement: enforce
+        rules:
+          - allow: {{method: GET, path: /x}}
+          {text_rule}
+      - host: api.example.test
+        port: 8000
+        path: /**
+        protocol: rest
+        enforcement: enforce
+        rules:
+          - allow: {{method: '*', path: /x}}
+"
+            );
+            let (configs, engine, ctx) =
+                two_endpoint_route_configs(&data, "api.example.test", "api");
+            let scenario = run_upgrade_scenario(
+                b"GET /x HTTP/1.1\r\nHost: api.example.test:8000\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+                b"hello",
+                move |mut client, mut upstream| tokio::spawn(async move {
+                    relay_with_route_selection(&configs, engine, &mut client, &mut upstream, &ctx).await
+                }),
+            ).await;
+            assert!(
+                scenario.response.starts_with("HTTP/1.1 101"),
+                "{}",
+                scenario.response
+            );
+            let bytes = scenario.upstream_seen;
+            let start = bytes.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+            let mut frames = &bytes[start..];
+            if allow_text {
+                assert_eq!(
+                    read_text_frame(&mut frames).await.unwrap(),
+                    (true, "hello".into())
+                );
+            } else {
+                assert!(
+                    frames.is_empty() || frames[0] & 0xf == 8,
+                    "only a close frame is allowed"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn route_selected_rest_websocket_upgrade_is_refused_beside_mcp() {
         // Both per-request protocols refuse upgrades on their selected path.
         let (configs, tunnel_engine, ctx) = jsonrpc_and_rest_route_configs("mcp", "enforce");
@@ -14959,6 +15429,7 @@ network_policies:
         let ctx = L7EvalContext::default();
         let raw = b"GET /items?label=pen;blue HTTP/1.1\r\nHost: example.test\r\n\r\n";
         let request = L7RequestInfo {
+            is_websocket: false,
             action: "GET".into(),
             target: "/items".into(),
             query_params: crate::l7::rest::parse_query_params("label=pen;blue").unwrap(),

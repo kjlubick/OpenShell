@@ -53,8 +53,24 @@ nix run .#openshell-test-runner -- run \
   --family features --package mcp-conformance
 ```
 
-The environment sets `OPENSHELL_TEST_MCP_CONFORMANCE_IMAGE` to an image the
-gateway can create sandboxes from and `OPENSHELL_TEST_MCP_CONFORMANCE_RUNNER`
-to the unpacked runner directory. The suite fails if either is missing. The
-sandbox must reach the test host at `host.openshell.internal`, so the suite
-can run on any driver whose environment provides both.
+For a standalone run on Linux, extract the host runner from the same image
+the sandbox will use. Only use a trusted image: the suite runs its Node
+binary and JavaScript directly on the host. On Kubernetes the rolling
+`mcp-conformance-latest` tag requires `image_pull_policy = "always"` under
+`[openshell.drivers.kubernetes]` to avoid a stale client. To keep the runner
+and client together even if the tag moves during a run, use a published
+commit for both. From the repository root at that commit:
+
+```shell
+export OPENSHELL_TEST_MCP_CONFORMANCE_IMAGE="ghcr.io/ai-openshell/openshell/e2e-workloads:mcp-conformance-$(git rev-parse HEAD)"
+docker pull "$OPENSHELL_TEST_MCP_CONFORMANCE_IMAGE"
+export OPENSHELL_TEST_MCP_CONFORMANCE_RUNNER="$(mktemp -d)/runner"
+nix run .#workload-images -- runner \
+  "$OPENSHELL_TEST_MCP_CONFORMANCE_IMAGE" "$OPENSHELL_TEST_MCP_CONFORMANCE_RUNNER"
+```
+
+For an offline build, load the same `openshell/e2e-mcp-conformance:dev` image
+into Docker and the driver's image store. Set `OPENSHELL_TEST_MCP_CONFORMANCE_IMAGE`
+to that local tag and skip the pull.
+Use a new directory when switching images. The sandbox must reach the test
+host at `host.openshell.internal`.

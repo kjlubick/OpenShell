@@ -264,14 +264,14 @@ releases: `k3s-agent-sandbox-v1` on v1.0.3, the local development default, and
 
 The `ubuntu-k3s` lanes register the gateway's ClusterIP Service directly, so
 recreating the Service requires reprovisioning the fixture. The `k3s` lane runs
-one plaintext gateway. The `k3s-ha` lane runs the supported HA configuration:
+one plaintext gateway. The `k3s-ha` lane uses `ubuntu-k3s-postgres` for HA:
 three gateway replicas sharing PostgreSQL, serving TLS, with the CLI connecting
 over mTLS. Before conformance, every installer waits up to five minutes for a
 connected gateway; interactive shells skip the wait. Each lane uploads its
 JUnit report, nextest log and, after a failure, the guest's diagnostics as an
 `e2e-results-*` artifact.
 
-The `features/gateway-session-migration` row runs on `ubuntu-k3s` with the
+The `features/gateway-session-migration` row runs on `ubuntu-k3s-postgres` with the
 exclusive `k3s-session-migration` installer. It starts one TLS gateway and four
 shared supervisors with PostgreSQL, then the testkit suite scales and rolls
 the gateway while checking session redistribution and active relay draining.
@@ -768,6 +768,7 @@ CI builds push SHA-tagged images to the private CI registry, `ghcr.io/<owner>/op
 | `.github/workflows/release-auto-tag.yml` | Weekdays at 14:00 Europe/Zurich, tags the next `-pre.N` on `main` when commits landed since the latest one, then dispatches Pre-release. It skips when the train has no `-pre.1` or its version is already stable, so push each train's `-pre.1` tag by hand. |
 | `.github/workflows/release-prerelease.yml` | Pre-release orchestrator, triggered by prerelease tag pushes or dispatched by Release Auto-Tag or manually. A tagless dispatch creates the next candidate on its branch; explicit tags select existing candidates. Builds, then publishes and qualifies in parallel. Qualification failure fails the run and sends the failure notification; published artifacts remain available. |
 | `.github/workflows/release-build.yml` | Shared version computation, binary and image builds, and package builds. Validates that the tag matches the caller's release kind. |
+| `.github/workflows/publish-workloads.yml` | Publishes [test workloads](tests/workload/README.md) to one GHCR package by commit SHA and build input hash on pushes to `main`. Updates `<name>-latest` after checking anonymous access for Linux amd64 and arm64. |
 | `.github/workflows/release-publish.yml` | Shared artifact assembly, OCI image tags and Helm chart publication, and package publication. Stable releases also publish release-labeled public schemas to Buf (`BUF_TOKEN` required) and GitHub Releases. SDK releases run in their own repositories; core publishes neither Python wheels nor TypeScript npm packages. Follow the [release captain checklist](.agents/skills/release-captain/SKILL.md#tuesday-cut-the-release) through SDK bump PRs and publication. |
 | `.github/workflows/release-notes.yml` | Generates notes for prerelease previews, notes-only previews, and stable releases. Stable releases reuse the promoted prerelease's preview when available. |
 | `.github/workflows/release-qualification.yml` | Reusable qualification suites and result aggregation. Runs security scans, conformance, continuity, feature integration, and protobuf compatibility. Both Codex review jobs are temporarily skipped pending fixes. |
@@ -840,6 +841,6 @@ After building the local artifacts with `nix run .#build-artifacts`, run the sui
 
 ```shell
 nix run .#openshell-test-runner -- run --matrix tests/suites/ci-matrix.yaml \
-  --suite features/service-router-envoy --environment ubuntu-k3s \
+  --suite features/service-router-envoy --environment ubuntu-k3s-app-listener-tls \
   --installer k3s-service-router-envoy
 ```

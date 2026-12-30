@@ -4,8 +4,8 @@
 use openshell_core::policy_identity::deterministic_policy_hash;
 use openshell_ocsf::ActionId;
 
-use super::l7::{UNREGISTERED_PERSISTED_QUERY, staged_audit_event};
-use super::routes::{AliasTarget, BinaryAliases, RequestRoute, UNMATCHED_PATH};
+use super::l7::{CONFLICTING_PERSISTED_NAME, UNREGISTERED_PERSISTED_QUERY, staged_audit_event};
+use super::routes::{AliasTarget, BinaryAliases, RequestRoute};
 use super::*;
 use crate::L7PolicyContext as L7EvalContext;
 use crate::l7::{L7Decision, L7RequestInfo};
@@ -44,6 +44,7 @@ fn ctx() -> L7EvalContext {
 
 fn request(action: &str, target: &str) -> L7RequestInfo {
     L7RequestInfo {
+        is_websocket: action.starts_with("WEBSOCKET_"),
         action: action.to_string(),
         target: target.to_string(),
         query_params: HashMap::new(),
@@ -1459,6 +1460,43 @@ fn owners(engine: &CedarOnlyEngine, method: &str, target: &str) -> Vec<String> {
 }
 
 #[test]
+fn websocket_grant_owners_distinguish_identical_get_requests() {
+    let source = r#"
+permit (principal, action == Sandbox::Action::"NetworkConnect",
+        resource == Sandbox::NetworkEndpoint::"api.example.com:443");
+@path("/a/**")
+permit (principal, action == Sandbox::Action::"HttpRequest",
+        resource == Sandbox::NetworkEndpoint::"api.example.com:443")
+when { context.method == "GET" && resource.protocol == "rest" };
+@path("/a/x") @protocol("websocket")
+permit (principal, action == Sandbox::Action::"HttpRequest",
+        resource == Sandbox::NetworkEndpoint::"api.example.com:443")
+when { context.method == "GET" && resource.protocol == "websocket" };
+"#;
+    let mut ws = owned_endpoint("ws", "/a/x", "GET");
+    ws.protocol = "websocket".into();
+    let mut policy = provider_policy(source, vec![owned_endpoint("rest", "/a/**", "GET"), ws]);
+    policy
+        .provider_credential_rules
+        .get_mut("_provider_work")
+        .unwrap()
+        .binaries
+        .push(openshell_core::proto::NetworkBinary {
+            path: "/usr/bin/curl".into(),
+        });
+    let engine = CedarOnlyEngine::from_proto(&policy).unwrap();
+    let handle = engine.l7_handle(engine.current_generation());
+    for (is_websocket, owner) in [(true, "ws"), (false, "rest")] {
+        let req = L7RequestInfo {
+            is_websocket,
+            ..request("GET", "/a/x")
+        };
+        let actual = handle.admitted_token_grant_owners(&ctx(), &req).unwrap();
+        assert_eq!(actual, std::collections::HashSet::from([owner.to_string()]));
+    }
+}
+
+#[test]
 fn token_grant_owner_requires_its_own_provider_rules_to_allow() {
     let engine = owner_engine(OWNER_POLICY);
     // Both endpoints cover the path, but only the broad endpoint's own
@@ -1647,20 +1685,20 @@ when {{ context.path like("/api/**", "/") }};
     );
     let guard = engine.read_engine().expect("engine");
     assert_eq!(
-        guard.route_request("api.example.com", 443, "/api/items"),
+        guard.route_request("api.example.com", 443, "/api/items", false),
         RequestRoute::Routed {
             endpoint_path: "/api/**".to_string()
         }
     );
     assert_eq!(
-        guard.route_request("api.example.com", 443, "/other"),
+        guard.route_request("api.example.com", 443, "/other", false),
         RequestRoute::Routed {
             endpoint_path: String::new()
         }
     );
     // Another matching host has only the glob's path.
     assert_eq!(
-        guard.route_request("other.example.com", 443, "/api/items"),
+        guard.route_request("other.example.com", 443, "/api/items", false),
         RequestRoute::Routed {
             endpoint_path: String::new()
         }
@@ -2029,6 +2067,16 @@ fn registry_setting(mode: &str) -> openshell_core::proto::NetworkEndpoint {
             fields: vec!["admin".to_string()],
         },
     );
+    // An entry that declares no name, so an explicit selection against it has
+    // nothing to be checked against.
+    registry.graphql_persisted_queries.insert(
+        "unnamed-doc".to_string(),
+        openshell_core::proto::GraphqlOperation {
+            operation_type: "query".to_string(),
+            operation_name: String::new(),
+            fields: vec!["viewer".to_string()],
+        },
+    );
     registry
 }
 
@@ -2047,6 +2095,16 @@ fn persisted(hash: Option<&str>, id: Option<&str>) -> L7RequestInfo {
         }),
         ..request("POST", "/graphql")
     }
+}
+
+/// The hash form carrying an explicit `operationName`, for the cases where the
+/// name the client sends is the variable under test.
+fn persisted_named(hash: Option<&str>, name: Option<&str>) -> L7RequestInfo {
+    let mut request = persisted(hash, None);
+    if let Some(graphql) = request.graphql.as_mut() {
+        graphql.operations[0].operation_name = name.map(str::to_string);
+    }
+    request
 }
 
 fn evaluate(engine: &CedarOnlyEngine, request: &L7RequestInfo) -> L7Decision {
@@ -2072,6 +2130,47 @@ fn hash_only_persisted_queries_resolve_through_the_registry() {
     } = evaluate(&engine, &persisted(Some("missing"), Some("abc123")));
     assert!(!allowed);
     assert_eq!(reason, UNREGISTERED_PERSISTED_QUERY);
+}
+
+/// A hash-only request must not carry an `operationName` its registry entry
+/// does not declare, on this engine as on the YAML one.
+///
+/// An entry declaring no name leaves nothing to match, so an explicit name is
+/// refused there too.
+///
+/// The entry's own name passes, and so does a request carrying no name, on a
+/// named entry and an unnamed one alike.
+#[test]
+fn hash_only_persisted_queries_refuse_an_undeclared_operation_name() {
+    let engine = CedarOnlyEngine::from_proto(&settings_policy(
+        GRAPHQL_POLICY,
+        vec![registry_setting("allow_registered")],
+    ))
+    .expect("policy loads");
+
+    assert!(
+        evaluate(&engine, &persisted_named(Some("abc123"), Some("Viewer"))).allowed,
+        "the name the entry declares must still pass"
+    );
+    assert!(
+        evaluate(&engine, &persisted(Some("abc123"), None)).allowed,
+        "a request carrying no name must still pass on a named entry"
+    );
+    assert!(
+        evaluate(&engine, &persisted(Some("unnamed-doc"), None)).allowed,
+        "a request carrying no name must still pass on an unnamed entry"
+    );
+
+    for (hash, name) in [("abc123", "Admin"), ("unnamed-doc", "Change")] {
+        let L7Decision {
+            allowed, reason, ..
+        } = evaluate(&engine, &persisted_named(Some(hash), Some(name)));
+        assert!(
+            !allowed,
+            "{hash} must not accept the undeclared name {name}"
+        );
+        assert_eq!(reason, CONFLICTING_PERSISTED_NAME);
+    }
 }
 
 #[test]
@@ -2148,6 +2247,85 @@ fn each_cedar_path_gets_its_own_endpoint_config() {
 }
 
 #[test]
+fn websocket_route_leaves_http_to_the_broader_rest_path() {
+    let source = r#"
+permit (principal, action == Sandbox::Action::"NetworkConnect",
+        resource == Sandbox::NetworkEndpoint::"api.example.com:443");
+@path("/api/**")
+permit (principal, action == Sandbox::Action::"HttpRequest",
+        resource == Sandbox::NetworkEndpoint::"api.example.com:443")
+when { context.method == "POST" && resource.protocol == "rest" };
+@path("/api/responses") @protocol("websocket")
+permit (principal, action == Sandbox::Action::"HttpRequest",
+        resource == Sandbox::NetworkEndpoint::"api.example.com:443")
+when { (context.method == "GET" || context.method == "WEBSOCKET_TEXT")
+       && resource.protocol == "websocket" };
+"#;
+    let engine = CedarOnlyEngine::from_policy_str(source).expect("policy loads");
+    let handle = engine.l7_handle(engine.current_generation());
+    let evaluate = |request: &L7RequestInfo| {
+        handle
+            .evaluate_request(&ctx_for("api.example.com"), request)
+            .unwrap()
+            .allowed
+    };
+    assert!(evaluate(&request("POST", "/api/responses")));
+    assert!(!evaluate(&request("GET", "/api/responses")));
+    assert!(evaluate(&L7RequestInfo {
+        is_websocket: true,
+        ..request("GET", "/api/responses")
+    }));
+    assert!(evaluate(&request("WEBSOCKET_TEXT", "/api/responses")));
+}
+
+#[test]
+fn rest_and_websocket_permits_only_allow_their_own_transport() {
+    let policy = |rest: &str, websocket: &str| {
+        format!(
+            r#"
+permit (principal, action == Sandbox::Action::"NetworkConnect",
+        resource == Sandbox::NetworkEndpoint::"api.example.com:443");
+@path("/api/**")
+permit (principal, action == Sandbox::Action::"HttpRequest",
+        resource == Sandbox::NetworkEndpoint::"api.example.com:443")
+when {{ context.method == "{rest}" && context.path == "/api/responses" }};
+@path("/api/responses") @protocol("websocket")
+permit (principal, action == Sandbox::Action::"HttpRequest",
+        resource == Sandbox::NetworkEndpoint::"api.example.com:443")
+when {{ context.method == "{websocket}" && context.path == "/api/responses" }};
+"#
+        )
+    };
+    for (rest, websocket) in [
+        ("POST", "GET"),
+        ("GET", "WEBSOCKET_TEXT"),
+        ("POST", "WEBSOCKET_TEXT"),
+    ] {
+        let engine =
+            CedarOnlyEngine::from_policy_str(&policy(rest, websocket)).expect("policy loads");
+        let handle = engine.l7_handle(engine.current_generation());
+        for (method, is_websocket, allowed) in [
+            ("GET", false, rest == "GET"),
+            ("GET", true, websocket == "GET"),
+            ("WEBSOCKET_TEXT", true, websocket == "WEBSOCKET_TEXT"),
+        ] {
+            let request = L7RequestInfo {
+                is_websocket,
+                ..request(method, "/api/responses")
+            };
+            assert_eq!(
+                handle
+                    .evaluate_request(&ctx_for("api.example.com"), &request)
+                    .unwrap()
+                    .allowed,
+                allowed,
+                "REST {rest}, WebSocket {websocket}, {method}, is_websocket={is_websocket}"
+            );
+        }
+    }
+}
+
+#[test]
 fn requests_take_the_inspection_of_their_routed_path() {
     let engine = CedarOnlyEngine::from_policy_str(PATHS_POLICY).expect("policy loads");
     let evaluate = |request: &L7RequestInfo| {
@@ -2159,10 +2337,22 @@ fn requests_take_the_inspection_of_their_routed_path() {
     assert!(evaluate(&request("GET", "/api/items")).allowed);
     assert_eq!(
         evaluate(&request("GET", "/other")),
-        L7Decision::deny(UNMATCHED_PATH, Vec::new()),
+        L7Decision::deny("no L7 endpoint path matched request", Vec::new()),
         "no inspected path matches, as the relay denies it"
     );
-    assert!(evaluate(&request("GET", "/ws")).allowed, "the upgrade");
+    let upgrade = L7RequestInfo {
+        is_websocket: true,
+        ..request("GET", "/ws")
+    };
+    assert!(evaluate(&upgrade).allowed, "the upgrade");
+    assert_eq!(
+        evaluate(&request("GET", "/ws")),
+        L7Decision::deny(
+            "websocket endpoint requires a valid WebSocket upgrade request",
+            Vec::new()
+        ),
+        "only a WebSocket path matches ordinary HTTP, as the relay reports it"
+    );
     let message = |operation_type: &str| L7RequestInfo {
         graphql: Some(crate::l7::graphql::GraphqlRequestInfo {
             operations: vec![crate::l7::graphql::GraphqlOperationInfo {
