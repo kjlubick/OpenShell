@@ -1034,6 +1034,7 @@ mod tests {
                 env: Vec::new(),
                 workdir: None,
                 pty: false,
+                pty_size: None,
             }),
         )
         .await

@@ -26,7 +26,7 @@ use openshell_isolation_interface::contract::Sha256Digest;
 use openshell_isolation_interface::contract::{
     BackendDescriptor, BackendError, BinaryIdentity, BoundaryConfirmation, BoundaryExitStatus,
     BoundarySignal, ExecSpec, ExecutableIdentity, ProcessInstance, ProvisioningEvidence,
-    ResolveError, ShellSpec,
+    ResolveError, ShellSpec, TerminalSize,
 };
 use rcgen::{CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, KeyUsagePurpose};
 use serde::{Deserialize, Serialize};
@@ -1265,6 +1265,8 @@ pub struct ExecSpecWire {
     pub env: Vec<(String, String)>,
     pub workdir: Option<String>,
     pub pty: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pty_size: Option<TerminalSize>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1311,6 +1313,7 @@ impl From<ExecSpec> for ExecSpecWire {
             env: spec.env,
             workdir: spec.workdir,
             pty: spec.pty,
+            pty_size: spec.pty_size,
         }
     }
 }
@@ -1329,6 +1332,7 @@ impl From<ExecSpecWire> for ExecSpec {
             env: spec.env,
             workdir: spec.workdir,
             pty: spec.pty,
+            pty_size: spec.pty_size,
         }
     }
 }
@@ -1852,6 +1856,7 @@ mod tests {
                 env: Vec::new(),
                 workdir: None,
                 pty: false,
+                pty_size: None,
             },
         })
         .unwrap();
@@ -2059,6 +2064,7 @@ mod tests {
 
         assert_eq!(wire.shell, None);
         assert_eq!(wire.runtime_helper, None);
+        assert_eq!(wire.pty_size, None);
     }
 
     #[test]
@@ -2071,6 +2077,7 @@ mod tests {
             env: Vec::new(),
             workdir: None,
             pty: false,
+            pty_size: None,
         };
 
         let decoded = ExecSpec::from(ExecSpecWire::from(spec));

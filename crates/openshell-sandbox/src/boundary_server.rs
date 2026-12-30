@@ -9007,6 +9007,7 @@ mod linux {
                 env: Vec::new(),
                 workdir: None,
                 pty: false,
+                pty_size: None,
             };
             let exec_request = RequestEnvelope::new(Request::Exec {
                 spec: exec_spec.clone(),
@@ -9808,6 +9809,7 @@ mod linux {
                     env: Vec::new(),
                     workdir: None,
                     pty: false,
+                    pty_size: None,
                 },
             })
             .expect("exec request");
@@ -10413,6 +10415,7 @@ mod linux {
                 env: Vec::new(),
                 workdir: None,
                 pty: false,
+                pty_size: None,
             };
             let mut exec_ids = Vec::new();
             for index in 0..12 {
@@ -10431,6 +10434,7 @@ mod linux {
                     env: Vec::new(),
                     workdir: None,
                     pty: false,
+                    pty_size: None,
                 })
                 .expect("fresh exec did not start within 10s")
                 .expect("fresh exec starts while idle execs occupy the pool"),
@@ -11034,6 +11038,7 @@ mod linux {
                 env: Vec::new(),
                 workdir: None,
                 pty: false,
+                pty_size: None,
             };
             let sleep_request = RequestEnvelope::new(Request::Exec {
                 spec: sleep_spec.clone(),
@@ -11133,6 +11138,7 @@ mod linux {
                     env: Vec::new(),
                     workdir: None,
                     pty: false,
+                    pty_size: None,
                 };
                 let request = RequestEnvelope::new(Request::Exec { spec: spec.clone() })
                     .expect("build exec status request");
@@ -11177,6 +11183,7 @@ mod linux {
                             env: Vec::new(),
                             workdir: None,
                             pty: false,
+                            pty_size: None,
                         }
                         .into(),
                     ),

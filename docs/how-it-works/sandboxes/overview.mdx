@@ -373,6 +373,9 @@ Run `exit` or press `Ctrl-D` to close this separate shell.
 
 OpenShell allocates a TTY automatically when both stdin and stdout are terminals. Force the behavior with `--tty` or disable it with `--no-tty`.
 
+The remote terminal starts at the client's window size and follows subsequent
+window changes.
+
 | Flag              | Purpose                                                  |
 | ----------------- | -------------------------------------------------------- |
 | `-n`, `--name`    | Sandbox to target.                                       |

@@ -376,8 +376,8 @@ impl LocalBoundaryExec {
     fn spawn_pty(&self, spec: &ExecSpec) -> Result<SpawnedExec, BackendError> {
         self.runtime.ensure_active()?;
         let winsize = Winsize {
-            ws_row: 24,
-            ws_col: 80,
+            ws_row: spec.pty_size.map_or(24, |size| size.rows.max(1)),
+            ws_col: spec.pty_size.map_or(80, |size| size.cols.max(1)),
             ws_xpixel: 0,
             ws_ypixel: 0,
         };
@@ -925,6 +925,7 @@ mod tests {
                 env: vec![],
                 workdir: None,
                 pty: false,
+                pty_size: None,
             })
             .expect("resolve workload shell");
 
@@ -955,6 +956,7 @@ mod tests {
                 env: vec![],
                 workdir: None,
                 pty: true,
+                pty_size: None,
             })
             .expect("resolve interactive workload shell");
 
@@ -980,6 +982,7 @@ mod tests {
             env,
             workdir: None,
             pty: false,
+            pty_size: None,
         };
 
         let command = executor.command(&spec(Vec::new())).expect("resolve exec");
@@ -1046,6 +1049,7 @@ mod tests {
                 env: Vec::new(),
                 workdir: None,
                 pty: false,
+                pty_size: None,
             })
             .expect("resolve exec");
         for key in [
@@ -1075,6 +1079,7 @@ mod tests {
                 env: vec![],
                 workdir: None,
                 pty: false,
+                pty_size: None,
             })
             .await
             .expect("spawn exec");
@@ -1112,6 +1117,7 @@ mod tests {
             env: Vec::new(),
             workdir: None,
             pty: false,
+            pty_size: None,
         }
     }
 
@@ -1348,6 +1354,7 @@ mod tests {
                 env: vec![],
                 workdir: None,
                 pty: false,
+                pty_size: None,
             })
             .await;
         assert!(matches!(result, Err(BackendError::Terminated(_))));
@@ -1381,6 +1388,7 @@ mod tests {
                     env: vec![],
                     workdir: None,
                     pty: false,
+                    pty_size: None,
                 })
                 .await;
             if let Ok(session) = &result {
@@ -1407,6 +1415,7 @@ mod tests {
                 env: vec![],
                 workdir: None,
                 pty: false,
+                pty_size: None,
             })
             .await;
         assert!(matches!(result, Err(BackendError::Process(_))));
@@ -1428,6 +1437,7 @@ mod tests {
                     env: vec![],
                     workdir: None,
                     pty: false,
+                    pty_size: None,
                 })
                 .await
         });
@@ -1461,6 +1471,7 @@ mod tests {
                 env: vec![],
                 workdir: None,
                 pty: false,
+                pty_size: None,
             })
         })
         .await
@@ -1494,6 +1505,7 @@ mod tests {
                 env: vec![],
                 workdir: None,
                 pty: false,
+                pty_size: None,
             })
             .await
             .expect("spawn exec");
@@ -1535,6 +1547,7 @@ mod tests {
                 env: vec![],
                 workdir: None,
                 pty,
+                pty_size: None,
             };
             let (result_tx, result_rx) = std::sync::mpsc::channel();
             std::thread::spawn(move || {
@@ -1567,6 +1580,7 @@ mod tests {
                 env: vec![],
                 workdir: None,
                 pty: false,
+                pty_size: None,
             })
             .await
             .expect("spawn exec");
@@ -1591,33 +1605,60 @@ mod tests {
 
     #[tokio::test]
     async fn pty_exec_exposes_resize_and_stable_wait() {
-        let session = executor()
-            .exec(ExecSpec {
-                program: "/bin/sh".to_string(),
-                args: vec!["-c".to_string(), "exit 7".to_string()],
-                shell: None,
-                runtime_helper: None,
-                env: vec![],
-                workdir: None,
-                pty: true,
+        use openshell_isolation_interface::contract::TerminalSize;
+        use tokio::io::AsyncBufReadExt;
+
+        let executor = executor();
+        for (pty_size, expected) in [
+            (Some(TerminalSize { cols: 93, rows: 31 }), "31 93"),
+            (None, "24 80"),
+        ] {
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                let mut session = executor
+                    .exec(ExecSpec {
+                        program: "/bin/sh".to_string(),
+                        args: vec![
+                            "-c".to_string(),
+                            "stty -echo && stty size && read -r line && stty size && exit 7"
+                                .to_string(),
+                        ],
+                        shell: None,
+                        runtime_helper: None,
+                        env: vec![],
+                        workdir: None,
+                        pty: true,
+                        pty_size,
+                    })
+                    .await
+                    .expect("spawn pty exec");
+                let mut sizes = tokio::io::BufReader::new(session.stdout).lines();
+                let first = sizes.next_line().await.unwrap().expect("first size query");
+                assert_eq!(first, expected);
+
+                session
+                    .terminal
+                    .as_ref()
+                    .expect("terminal")
+                    .resize(101, 37)
+                    .await
+                    .expect("resize");
+                let mut stdin = session.stdin.take().expect("stdin");
+                stdin
+                    .write_all(b"go\n")
+                    .await
+                    .expect("release second query");
+                let second = sizes.next_line().await.unwrap().expect("second size query");
+                assert_eq!(second, "37 101");
+                for _ in 0..2 {
+                    assert_eq!(
+                        session.process.wait().await.unwrap(),
+                        BoundaryExitStatus::Exited(7)
+                    );
+                }
             })
             .await
-            .expect("spawn pty exec");
-        session
-            .terminal
-            .as_ref()
-            .expect("terminal")
-            .resize(120, 40)
-            .await
-            .expect("resize");
-        assert_eq!(
-            session.process.wait().await.unwrap(),
-            BoundaryExitStatus::Exited(7)
-        );
-        assert_eq!(
-            session.process.wait().await.unwrap(),
-            BoundaryExitStatus::Exited(7)
-        );
+            .expect("PTY size queries and exit should complete");
+        }
     }
 
     #[tokio::test]
@@ -1631,6 +1672,7 @@ mod tests {
                 env: vec![],
                 workdir: None,
                 pty: true,
+                pty_size: None,
             })
             .await
             .expect("spawn pty exec");
@@ -1673,6 +1715,7 @@ mod tests {
                 env: vec![],
                 workdir: None,
                 pty: false,
+                pty_size: None,
             })
             .await
             .expect("spawn exec");
@@ -1708,6 +1751,7 @@ mod tests {
                 env: vec![],
                 workdir: None,
                 pty: true,
+                pty_size: None,
             })
             .await
             .expect("spawn pty exec");
@@ -1851,6 +1895,7 @@ mod tests {
             env: vec![],
             workdir: Some(scratch.path().to_str().unwrap().into()),
             pty: true,
+            pty_size: None,
         };
 
         // Reserve exactly the two descriptors openpty needs; the master

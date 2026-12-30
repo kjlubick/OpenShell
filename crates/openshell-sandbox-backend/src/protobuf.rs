@@ -216,6 +216,10 @@ impl WireMessage for w::ExecSpecWire {
                 .collect(),
             workdir: self.workdir.clone(),
             pty: self.pty,
+            pty_size: self.pty_size.map(|size| p::TerminalSize {
+                cols: u32::from(size.cols),
+                rows: u32::from(size.rows),
+            }),
         })
     }
     fn from_proto(v: Self::Proto) -> Result<Self, FrameError> {
@@ -233,6 +237,15 @@ impl WireMessage for w::ExecSpecWire {
             env: v.env.into_iter().map(|v| (v.name, v.value)).collect(),
             workdir: v.workdir,
             pty: v.pty,
+            pty_size: v
+                .pty_size
+                .map(|size| -> Result<_, FrameError> {
+                    Ok(c::TerminalSize {
+                        cols: number(size.cols.into())?,
+                        rows: number(size.rows.into())?,
+                    })
+                })
+                .transpose()?,
         })
     }
 }
@@ -994,6 +1007,7 @@ mod tests {
                 env: vec![],
                 workdir: None,
                 pty: false,
+                pty_size: None,
             },
         })
         .unwrap();
@@ -1017,6 +1031,63 @@ mod tests {
         let changed = w::RequestEnvelope::from_proto(value).unwrap();
         assert_eq!(changed.request_id, request.request_id);
         assert_ne!(changed.payload_digest, request.payload_digest);
+    }
+
+    #[test]
+    fn exec_launch_size_survives_wire_round_trip() {
+        for size in [
+            None,
+            Some(serde_json::json!({ "cols": 93, "rows": 31 })),
+            Some(serde_json::json!({ "cols": u16::MAX, "rows": u16::MAX })),
+        ] {
+            let mut launch = serde_json::json!({
+                "program": "console-app",
+                "args": [],
+                "env": [],
+                "pty": true,
+            });
+            if let Some(size) = &size {
+                launch["pty_size"] = size.clone();
+            }
+            let spec = serde_json::from_value(launch).unwrap();
+            let request = w::RequestEnvelope::new(w::Request::Exec { spec }).unwrap();
+            let decoded: w::RequestEnvelope = decode(&encode(&request).unwrap()).unwrap();
+            let w::Request::Exec { spec } = decoded.request else {
+                panic!("expected exec request");
+            };
+            let spec = c::ExecSpec::from(spec);
+            assert!(spec.pty);
+            assert_eq!(
+                serde_json::to_value(w::ExecSpecWire::from(spec))
+                    .unwrap()
+                    .get("pty_size"),
+                size.as_ref()
+            );
+        }
+    }
+
+    #[test]
+    fn exec_launch_size_preserves_legacy_wire_encoding() {
+        // Protobuf fields 1 (program) and 7 (pty) from before the size field.
+        let legacy = b"\x0a\x03app\x38\x01";
+        let spec: w::ExecSpecWire = decode(legacy).unwrap();
+        assert_eq!(spec.program, "app");
+        assert!(spec.pty);
+        assert_eq!(spec.pty_size, None);
+        assert_eq!(encode(&spec).unwrap().as_slice(), legacy);
+    }
+
+    #[test]
+    fn exec_launch_size_rejects_wire_dimensions_outside_u16() {
+        let overflow = u32::from(u16::MAX) + 1;
+        for (cols, rows) in [(overflow, 31), (93, overflow)] {
+            let spec = p::ExecSpec {
+                pty: true,
+                pty_size: Some(p::TerminalSize { cols, rows }),
+                ..Default::default()
+            };
+            assert!(w::ExecSpecWire::from_proto(spec).is_err());
+        }
     }
 
     #[test]

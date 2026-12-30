@@ -20,6 +20,7 @@ use crate::main_session::{MainOutput, MainSession};
 use libc;
 use miette::{IntoDiagnostic, Result};
 use openshell_core::VERSION;
+use openshell_isolation_interface::contract::TerminalSize;
 use openshell_ocsf::{
     ActionId, ActivityId, DispositionId, SeverityId, SshActivityBuilder, StatusId, ocsf_emit,
 };
@@ -913,6 +914,7 @@ impl russh::server::Handler for SshHandler {
                     env: vec![],
                     workdir: None,
                     pty: false,
+                    pty_size: None,
                 },
             )
             .await?;
@@ -1169,6 +1171,7 @@ impl SshHandler {
                 env: Vec::new(),
                 workdir: None,
                 pty: false,
+                pty_size: None,
             };
             // Like exec requests, start inline: a close is handled only after
             // the process is registered with this channel.
@@ -1313,7 +1316,10 @@ impl SshHandler {
             .ok_or_else(|| anyhow::anyhow!("start_shell on unknown channel {channel:?}"))?;
         let no_login_shell = state.no_login_shell;
         let pty = state.pty_request.take();
-        let pty_requested = pty.is_some();
+        let pty_size = pty.as_ref().map(|request| TerminalSize {
+            cols: to_u16(request.col_width.max(1)),
+            rows: to_u16(request.row_height.max(1)),
+        });
         let env = pty
             .as_ref()
             .map(|request| vec![("TERM".to_string(), request.term.clone())])
@@ -1331,22 +1337,11 @@ impl SshHandler {
                 runtime_helper: None,
                 env,
                 workdir: None,
-                pty: pty_requested,
+                pty: pty.is_some(),
+                pty_size,
             },
         )
-        .await?;
-        if let (Some(pty), Some(terminal)) = (
-            pty,
-            self.channels
-                .get(&channel)
-                .and_then(|state| state.terminal.as_ref()),
-        ) {
-            terminal
-                .resize(to_u16(pty.col_width.max(1)), to_u16(pty.row_height.max(1)))
-                .await
-                .map_err(|error| anyhow::anyhow!(error.to_string()))?;
-        }
-        Ok(())
+        .await
     }
 
     async fn start_exec_spec(

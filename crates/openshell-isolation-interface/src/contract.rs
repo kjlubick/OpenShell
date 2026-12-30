@@ -355,6 +355,15 @@ pub type BoundaryInput = Box<dyn AsyncWrite + Send + Unpin>;
 /// A boxed async reader from a boundary process's stdout or stderr.
 pub type BoundaryOutput = Box<dyn AsyncRead + Send + Unpin>;
 
+/// Terminal dimensions in character cells.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalSize {
+    /// Number of columns.
+    pub cols: u16,
+    /// Number of rows.
+    pub rows: u16,
+}
+
 /// What to run inside the boundary via [`BoundaryExec`].
 #[derive(Debug, Clone)]
 pub struct ExecSpec {
@@ -374,6 +383,8 @@ pub struct ExecSpec {
     pub workdir: Option<String>,
     /// Whether to allocate a PTY.
     pub pty: bool,
+    /// Initial PTY size in character cells.
+    pub pty_size: Option<TerminalSize>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

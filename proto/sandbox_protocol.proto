@@ -330,6 +330,12 @@ message ExecSpec {
   repeated EnvironmentEntry env = 5 [(openshell.options.v1.secret) = true];
   optional string workdir = 6;
   bool pty = 7;
+  // Initial PTY size in character cells.
+  TerminalSize pty_size = 8;
+}
+message TerminalSize {
+  uint32 cols = 1;
+  uint32 rows = 2;
 }
 message EnvironmentEntry {
   string name = 1;
