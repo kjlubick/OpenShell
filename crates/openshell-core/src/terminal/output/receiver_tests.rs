@@ -217,8 +217,8 @@ fn filtered_console_cannot_dispatch_clipboard_at_any_split() {
             assert!(rendered.ends_with(VISIBLE), "{name}, split {split}");
 
             let mut redirected = TerminalOutput::new(false);
-            assert!(render(&mut redirected, &input[..split]) == &input[..split]);
-            assert!(render(&mut redirected, &input[split..]) == &input[split..]);
+            assert_eq!(render(&mut redirected, &input[..split]), input[..split]);
+            assert_eq!(render(&mut redirected, &input[split..]), input[split..]);
         }
 
         let mut console = TerminalOutput::new(true);

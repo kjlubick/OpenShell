@@ -66,14 +66,14 @@ impl SshChild {
 pub(super) fn console_mode(console: BorrowedHandle<'_>) -> Option<u32> {
     let mut mode = 0;
     // SAFETY: the console handle stays live under the borrow and mode is writable.
-    (unsafe { GetConsoleMode(console.as_raw_handle(), &mut mode) } != 0).then_some(mode)
+    (unsafe { GetConsoleMode(console.as_raw_handle(), &raw mut mode) } != 0).then_some(mode)
 }
 
 #[allow(unsafe_code)]
 fn window_size(console: BorrowedHandle<'_>) -> io::Result<COORD> {
     let mut info = CONSOLE_SCREEN_BUFFER_INFO::default();
     // SAFETY: the handle stays live and info is a writable out buffer.
-    if unsafe { GetConsoleScreenBufferInfo(console.as_raw_handle(), &mut info) } == 0 {
+    if unsafe { GetConsoleScreenBufferInfo(console.as_raw_handle(), &raw mut info) } == 0 {
         return Err(io::Error::last_os_error());
     }
     // The display may be smaller than the console's backing buffer.
@@ -120,7 +120,7 @@ pub(super) async fn run<T>(
         .wrap_err("failed to create SSH pseudoconsole")?;
     let child = process::Process::spawn(
         &command,
-        console.console.0,
+        console.pty.0,
         input_terminal.is_none().then(|| stdin.as_handle()),
         stderr_pipe
             .as_ref()
@@ -133,12 +133,8 @@ pub(super) async fn run<T>(
     drop(stderr_pipe);
     let mut child = SshChild(Child::Console(child));
 
-    let Console {
-        input,
-        output,
-        console,
-    } = console;
-    if let Err(error) = start_console.send(console) {
+    let Console { input, output, pty } = console;
+    if let Err(error) = start_console.send(pty) {
         drop(output);
         drop(input);
         drop(error);
@@ -206,7 +202,7 @@ struct Console {
     input: NamedPipeServer,
     output: NamedPipeServer,
     // Drop both pipes before the pseudoconsole if startup fails.
-    console: PseudoConsole,
+    pty: PseudoConsole,
 }
 
 impl Console {
@@ -225,14 +221,14 @@ impl Console {
                 console_input.as_raw_handle(),
                 console_output.as_raw_handle(),
                 0,
-                &mut console,
+                &raw mut console,
             )
         };
         check_status(status)?;
         Ok(Self {
             input,
             output,
-            console: PseudoConsole(console),
+            pty: PseudoConsole(console),
         })
     }
 }
@@ -252,7 +248,7 @@ async fn console_pipe(read_from_console: bool) -> io::Result<(NamedPipeServer, F
     relay.connect().await?;
     let mut client = 0;
     // SAFETY: relay is a live connected pipe and client is a writable DWORD.
-    if unsafe { GetNamedPipeClientProcessId(relay.as_raw_handle(), &mut client) } == 0 {
+    if unsafe { GetNamedPipeClientProcessId(relay.as_raw_handle(), &raw mut client) } == 0 {
         return Err(io::Error::last_os_error());
     }
     if client != std::process::id() {
@@ -278,7 +274,7 @@ fn start_controller(
             };
             // Both Win32 console calls are synchronous. Keep them off the
             // async relay so terminal backpressure cannot stall its deadline.
-            while let Err(RecvTimeoutError::Timeout) = stop.recv_timeout(SIZE_POLL_INTERVAL) {
+            while stop.recv_timeout(SIZE_POLL_INTERVAL) == Err(RecvTimeoutError::Timeout) {
                 let Ok(size) = window_size(stdout.as_handle()) else {
                     continue;
                 };
@@ -408,8 +404,8 @@ fn read_console(console: BorrowedHandle<'_>, output: &mut [u16]) -> io::Result<u
         ReadConsoleW(
             console.as_raw_handle(),
             output.as_mut_ptr().cast(),
-            output.len() as u32,
-            &mut count,
+            u32::try_from(output.len()).map_err(io::Error::other)?,
+            &raw mut count,
             std::ptr::null(),
         )
     } == 0
@@ -609,19 +605,19 @@ mod tests {
     }
 
     async fn assert_interactive_probe(mode: &str) {
+        const RESIZED: &[u8] = b"second-size=101x34";
         let mut session = Console::new(COORD { X: 79, Y: 27 }).await.unwrap();
-        let mut child =
-            process::Process::spawn(&probe(mode), session.console.0, None, None).unwrap();
+        let mut child = process::Process::spawn(&probe(mode), session.pty.0, None, None).unwrap();
 
         read_through(&mut session.output, b"first-size=79x27").await;
-        session.console.resize(COORD { X: 101, Y: 34 }).unwrap();
+        session.pty.resize(COORD { X: 101, Y: 34 }).unwrap();
         session
             .input
             .write_all("ready 雪🙂\r".as_bytes())
             .await
             .unwrap();
         let resized = read_through(&mut session.output, b"ready-for-interrupt").await;
-        const RESIZED: &[u8] = b"second-size=101x34";
+
         assert!(resized.windows(RESIZED.len()).any(|part| part == RESIZED));
         session.input.write_all(&[3]).await.unwrap();
         if mode == "relay" {
@@ -659,7 +655,7 @@ mod tests {
         let mut session = Console::new(COORD { X: 80, Y: 25 }).await.unwrap();
         let mut child = process::Process::spawn(
             &probe,
-            session.console.0,
+            session.pty.0,
             Some(input.as_handle()),
             Some(stderr.as_handle()),
         )

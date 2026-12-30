@@ -512,7 +512,7 @@ mod tests {
     async fn shared_terminal_writes_stay_together_across_short_writes() {
         let stdout = b"\x1b[32mout\x1b[0m".as_slice();
         let stderr = b"\x1b[31merr\x1b[0m".as_slice();
-        let bytes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let bytes = Arc::new(Mutex::new(Vec::new()));
         let recorded = bytes.clone();
         let writer = TerminalWriter::with_writer(move |_, input| {
             ShortWriter {

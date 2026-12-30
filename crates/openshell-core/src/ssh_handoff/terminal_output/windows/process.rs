@@ -28,7 +28,7 @@ use windows_sys::Win32::System::Threading::{
 };
 
 pub(super) struct Process {
-    process: OwnedHandle,
+    handle: OwnedHandle,
     waiter: Option<JoinHandle<io::Result<ExitStatus>>>,
     status: Option<ExitStatus>,
 }
@@ -73,7 +73,8 @@ impl Process {
             )?;
         }
         let mut startup = STARTUPINFOEXW::default();
-        startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+        startup.StartupInfo.cb =
+            u32::try_from(size_of::<STARTUPINFOEXW>()).expect("STARTUPINFOEXW fits a DWORD");
         startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
         // Null standard handles are filled from the pseudoconsole. Explicitly
         // pass redirected handles so their bytes bypass the console host.
@@ -97,9 +98,9 @@ impl Process {
                 i32::from(!handles.is_empty()),
                 CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT,
                 environment.as_ptr().cast(),
-                directory.as_ref().map_or(ptr::null(), |path| path.as_ptr()),
-                &startup.StartupInfo,
-                &mut info,
+                directory.as_ref().map_or(ptr::null(), Vec::as_ptr),
+                &raw const startup.StartupInfo,
+                &raw mut info,
             )
         } == 0
         {
@@ -109,7 +110,7 @@ impl Process {
         let process = unsafe { OwnedHandle::from_raw_handle(info.hProcess) };
         drop(unsafe { OwnedHandle::from_raw_handle(info.hThread) });
         Ok(Self {
-            process,
+            handle: process,
             waiter: None,
             status: None,
         })
@@ -120,7 +121,7 @@ impl Process {
             return Ok(status);
         }
         if self.waiter.is_none() {
-            let handle = self.process.try_clone()?;
+            let handle = self.handle.try_clone()?;
             self.waiter = Some(tokio::task::spawn_blocking(move || wait(handle)));
         }
         let result = self.waiter.as_mut().expect("waiter initialized").await;
@@ -131,7 +132,7 @@ impl Process {
     }
 
     pub(super) async fn kill(&mut self) -> io::Result<()> {
-        terminate(&self.process)?;
+        terminate(&self.handle)?;
         self.wait().await?;
         Ok(())
     }
@@ -140,7 +141,7 @@ impl Process {
 impl Drop for Process {
     fn drop(&mut self) {
         if self.status.is_none() {
-            let _ = terminate(&self.process);
+            let _ = terminate(&self.handle);
         }
     }
 }
@@ -150,7 +151,7 @@ fn wait(handle: OwnedHandle) -> io::Result<ExitStatus> {
     let mut status = 0;
     // SAFETY: the owned handle names a process and status is writable.
     if unsafe { WaitForSingleObject(handle.as_raw_handle(), INFINITE) } != WAIT_OBJECT_0
-        || unsafe { GetExitCodeProcess(handle.as_raw_handle(), &mut status) } == 0
+        || unsafe { GetExitCodeProcess(handle.as_raw_handle(), &raw mut status) } == 0
     {
         return Err(io::Error::last_os_error());
     }
@@ -186,7 +187,7 @@ fn inheritable_handle(handle: BorrowedHandle<'_>) -> io::Result<OwnedHandle> {
             process,
             handle.as_raw_handle(),
             process,
-            &mut duplicate,
+            &raw mut duplicate,
             0,
             1,
             DUPLICATE_SAME_ACCESS,
@@ -210,14 +211,14 @@ impl ProcessAttributes {
     fn new(count: u32) -> io::Result<Self> {
         let mut size = 0;
         // SAFETY: a null list queries the necessary allocation size.
-        unsafe { InitializeProcThreadAttributeList(ptr::null_mut(), count, 0, &mut size) };
+        unsafe { InitializeProcThreadAttributeList(ptr::null_mut(), count, 0, &raw mut size) };
         if size == 0 {
             return Err(io::Error::last_os_error());
         }
         let mut storage = vec![0; size.div_ceil(size_of::<usize>())];
         let raw = storage.as_mut_ptr().cast();
         // SAFETY: raw is suitably aligned and has at least size writable bytes.
-        if unsafe { InitializeProcThreadAttributeList(raw, count, 0, &mut size) } == 0 {
+        if unsafe { InitializeProcThreadAttributeList(raw, count, 0, &raw mut size) } == 0 {
             return Err(io::Error::last_os_error());
         }
         Ok(Self {
@@ -274,7 +275,7 @@ fn command_line<'a>(args: impl Iterator<Item = &'a OsStr>) -> io::Result<Vec<u16
     let mut line = Vec::new();
     for part in args {
         if !line.is_empty() {
-            line.push(b' ' as u16);
+            line.push(u16::from(b' '));
         }
         line.push(QUOTE);
         let mut slashes = 0;
@@ -331,7 +332,7 @@ fn environment_block(vars: &[(OsString, OsString)]) -> io::Result<Vec<u16>> {
     let mut block = Vec::new();
     for (key, value) in vars {
         block.extend(key.encode_wide());
-        block.push(b'=' as u16);
+        block.push(u16::from(b'='));
         block.extend(wide_z(value)?);
     }
     if block.is_empty() {
@@ -375,9 +376,10 @@ fn find_executable(program: &OsStr, environment: &[(OsString, OsString)]) -> io:
 
 #[allow(unsafe_code)]
 fn system_directory(read: unsafe extern "system" fn(*mut u16, u32) -> u32) -> Option<PathBuf> {
-    let mut buffer = [0; 260];
+    const CAPACITY: u32 = 260;
+    let mut buffer = [0; CAPACITY as usize];
     // SAFETY: buffer holds the number of writable wide characters specified.
-    let count = unsafe { read(buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
+    let count = unsafe { read(buffer.as_mut_ptr(), CAPACITY) } as usize;
     (count != 0 && count < buffer.len())
         .then(|| PathBuf::from(OsString::from_wide(&buffer[..count])))
 }
