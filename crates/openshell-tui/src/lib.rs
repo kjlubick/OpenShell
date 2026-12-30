@@ -1071,7 +1071,7 @@ async fn run_sandbox_ssh(
             if let Some(warning) = &unverified_warning {
                 eprintln!("{warning}");
             }
-            run_ssh_with_terminal_output(command, async |child| {
+            run_ssh_with_terminal_output(command, true, async |child| {
                 child.wait().await.into_diagnostic()
             })
             .await

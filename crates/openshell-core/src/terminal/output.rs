@@ -48,21 +48,19 @@ enum State {
     #[default]
     Text,
     Escape,
-    ControlHeader(Control),
-    DiscardDcs,
-    DiscardDcsEscape,
+    CsiHeader,
+    Dcs {
+        tmux: bool,
+    },
+    DcsEscape {
+        tmux: bool,
+    },
     OscSelector,
     OscBody,
     OscEscape,
 }
 
-#[derive(Clone, Copy)]
-enum Control {
-    Csi,
-    Dcs,
-}
-
-/// Holds control headers and OSC strings until they can be classified. Keeping
+/// Holds control headers and control strings until they can be classified. Keeping
 /// incomplete prefixes prevents another handle from completing a forbidden
 /// command on the same terminal.
 #[derive(Default)]
@@ -132,67 +130,83 @@ impl TerminalFilter {
             _ => 0xff,
         };
 
-        match (self.state, code) {
-            (State::OscEscape, b'\\') => {
+        if matches!(self.state, State::OscEscape) {
+            if code == b'\\' {
                 self.finish_osc(b"\x1b\\", output);
                 return;
             }
-            (State::DiscardDcsEscape, b'\\' | ST | 0x18 | 0x1a) => {
-                self.reset();
-                return;
-            }
             // ESC followed by anything other than ST starts a fresh escape.
-            (State::OscEscape | State::DiscardDcsEscape, _) => self.start_escape(),
-            _ => {}
+            self.start_escape();
         }
 
         match (self.state, code) {
-            (State::DiscardDcs, ESC) => self.state = State::DiscardDcsEscape,
-            (State::DiscardDcs, ST | 0x18 | 0x1a) => self.reset(),
-            (State::DiscardDcs, _) => {}
+            (State::DcsEscape { .. }, b'\\') | (State::Dcs { .. }, ST) => self.finish_dcs(output),
+            (State::Dcs { .. } | State::DcsEscape { .. }, 0x18 | 0x1a)
+            | (State::DcsEscape { .. }, ST) => self.reset(),
+            (State::Dcs { tmux }, ESC) => self.state = State::DcsEscape { tmux },
+            // A plain DCS can end at the second ESC; tmux quotes literal ESC
+            // by doubling it, so that pair belongs to the discarded payload.
+            (State::DcsEscape { tmux: false }, ESC) => self.pending.clear(),
+            (State::DcsEscape { tmux }, _) => {
+                self.pending.clear();
+                self.state = State::Dcs { tmux };
+            }
+            (State::Dcs { tmux: false }, _) => {
+                self.extend_pending(bytes, MAX_CONTROL_HEADER_BYTES);
+                if self.pending == b"\x1bPtmux;" {
+                    self.pending.clear();
+                    self.state = State::Dcs { tmux: true };
+                }
+            }
+            (State::Dcs { tmux: true }, _) => {}
             (_, OSC) => {
                 self.pending.clear();
                 self.pending.extend_from_slice(bytes);
                 self.start_osc();
             }
-            (_, CSI | DCS) => {
+            (_, DCS) => self.start_dcs(),
+            (_, CSI) => {
                 self.pending.clear();
                 self.pending.extend_from_slice(bytes);
-                self.state = State::ControlHeader(if code == CSI {
-                    Control::Csi
-                } else {
-                    Control::Dcs
-                });
+                self.state = State::CsiHeader;
             }
-            (State::ControlHeader(_), ESC) => self.start_escape(),
-            (State::ControlHeader(_), ST | 0x18 | 0x1a) => self.reset(),
-            (State::ControlHeader(control), 0x40..=0x7e) => {
-                self.finish_control_header(control, bytes, output);
+            (State::CsiHeader, ESC) => self.start_escape(),
+            (State::CsiHeader, ST | 0x18 | 0x1a) => self.reset(),
+            (State::CsiHeader, 0x40..=0x7e) => {
+                self.finish_csi(bytes, output);
             }
-            (State::ControlHeader(_), 0x00..=0x3f | 0x7f) => {
+            (State::CsiHeader, 0x00..=0x3f | 0x7f) => {
                 self.extend_pending(bytes, MAX_CONTROL_HEADER_BYTES);
             }
-            (State::ControlHeader(_), _) => self.pending.clear(),
+            (State::CsiHeader, _) => self.pending.clear(),
             (State::Text, ESC) => self.start_escape(),
             (State::Text, _) => output.extend_from_slice(bytes),
             (State::Escape, ESC) if self.pending.last() != Some(&ESC) => self.start_escape(),
             (State::Escape, ESC | 0x20..=0x2f) => {
                 self.extend_pending(bytes, MAX_OSC_HEADER_BYTES);
             }
-            (State::Escape, b'[' | b'P')
+            (State::Escape, b'P') => {
+                if self.pending.last() == Some(&ESC) {
+                    self.start_dcs();
+                } else {
+                    // GNU Screen recognizes DCS even after ESC intermediates.
+                    self.pending.clear();
+                    self.state = State::Dcs { tmux: false };
+                }
+            }
+            (State::Escape, b'[')
                 if self.pending.is_empty() || self.pending.last() == Some(&ESC) =>
             {
                 self.extend_pending(bytes, MAX_CONTROL_HEADER_BYTES);
-                self.state = State::ControlHeader(if code == b'[' {
-                    Control::Csi
-                } else {
-                    Control::Dcs
-                });
+                self.state = State::CsiHeader;
             }
-            (State::Escape, b']')
-                if self.pending.is_empty() || self.pending.last() == Some(&ESC) =>
-            {
-                self.extend_pending(bytes, MAX_OSC_HEADER_BYTES);
+            (State::Escape, b']') => {
+                // Discard malformed OSC openers on receivers that ignore intermediates.
+                if self.pending.last() == Some(&ESC) {
+                    self.extend_pending(bytes, MAX_OSC_HEADER_BYTES);
+                } else {
+                    self.pending.clear();
+                }
                 self.start_osc();
             }
             // In a terminal that supports legacy encoding switches, ESC % @
@@ -248,30 +262,37 @@ impl TerminalFilter {
                 self.state = State::OscBody;
             }
             (State::OscBody, _) => self.extend_pending(bytes, MAX_OSC_BYTES),
-            (State::OscEscape | State::DiscardDcsEscape, _) => {
+            (State::OscEscape, _) => {
                 unreachable!("handled before applying the next unit")
             }
         }
     }
 
-    fn finish_control_header(&mut self, control: Control, final_byte: &[u8], output: &mut Vec<u8>) {
-        // A DEC macro can store hex-encoded terminal commands and execute
-        // them inside the receiver, past this filter. Reject definitions (!z)
-        // and invocations (*z), including headers padded with ignored controls.
-        let macro_intermediate = match control {
-            Control::Csi => b'*',
-            Control::Dcs => b'!',
-        };
-        let is_macro = final_byte == b"z" && self.pending.contains(&macro_intermediate);
+    fn finish_csi(&mut self, final_byte: &[u8], output: &mut Vec<u8>) {
+        // Reject invocation of DEC macros, including headers padded with ignored controls.
+        let is_macro = final_byte == b"z" && self.pending.contains(&b'*');
         self.extend_pending(final_byte, MAX_CONTROL_HEADER_BYTES);
-        let accepted = !is_macro && !self.pending.is_empty();
-        if accepted {
+        if !is_macro {
             output.extend_from_slice(&self.pending);
         }
         self.reset();
-        if !accepted && matches!(control, Control::Dcs) {
-            self.state = State::DiscardDcs;
+    }
+
+    fn start_dcs(&mut self) {
+        self.pending.clear();
+        self.pending.extend_from_slice(b"\x1bP");
+        self.state = State::Dcs { tmux: false };
+    }
+
+    fn finish_dcs(&mut self, output: &mut Vec<u8>) {
+        // GNU Screen can concatenate the contents of separate DCS wrappers,
+        // and DEC macros can replay encoded controls. Only emit complete,
+        // ASCII-only display queries using the portable seven-bit framing.
+        if allowed_dcs_query(&self.pending) {
+            output.extend_from_slice(&self.pending);
+            output.extend_from_slice(b"\x1b\\");
         }
+        self.reset();
     }
 
     fn start_escape(&mut self) {
@@ -313,12 +334,12 @@ impl TerminalFilter {
 }
 
 fn blocked_osc_selector(selector: u16) -> bool {
-    // Window and icon titles, working directory, hyperlinks, and clipboard.
-    matches!(selector, 0 | 1 | 2 | 7 | 8 | 21 | 52)
+    // Window and icon titles, working directory, hyperlinks, clipboard, and Kitty notifications.
+    matches!(selector, 0 | 1 | 2 | 7 | 8 | 21 | 52 | 99)
 }
 
 fn allowed_osc_payload(selector: u16, sequence: &[u8]) -> bool {
-    if !matches!(selector, 9 | 50 | 777 | 1337 | 9001) {
+    if !matches!(selector, 9 | 50 | 633 | 777 | 1337 | 9001) {
         return true;
     }
     let field = sequence
@@ -344,10 +365,32 @@ fn allowed_osc_payload(selector: u16, sequence: &[u8]) -> bool {
             action.trim_ascii(),
             b"Copy" | b"CopyToClipboard" | b"EndCopy" | b"CurrentDir"
         ),
+        // VS Code decodes the property name before applying terminal metadata
+        // such as Cwd. Preserve its prompt and command markers.
+        633 => action != b"P",
         777 => action != b"notify",
         9001 => action != b"CmdNotFound",
         _ => unreachable!("handled selectors checked above"),
     }
+}
+
+fn allowed_dcs_query(sequence: &[u8]) -> bool {
+    if let Some(query) = sequence.strip_prefix(b"\x1bP$q") {
+        // DECRQSS requests settings such as colors and cursor style.
+        return matches!(
+            query,
+            [params @ .., 0x40..=0x7e] if params.iter().all(|byte| matches!(byte, 0x20..=0x3f))
+        );
+    }
+    if let Some(query) = sequence.strip_prefix(b"\x1bP+q") {
+        // XTGETTCAP accepts semicolon-separated hex capability names.
+        return query.split(|&byte| byte == b';').all(|name| {
+            !name.is_empty()
+                && name.len().is_multiple_of(2)
+                && name.iter().all(u8::is_ascii_hexdigit)
+        });
+    }
+    false
 }
 
 #[cfg(test)]
@@ -445,6 +488,7 @@ mod tests {
         let input = concat!(
             "\x1b]0;window-and-icon\x07\x1b]1;icon\x07\x1b]2;window\x07",
             "\x1b]21;DEC-window\x07",
+            "\x1b(]0;window-and-icon\x07",
             "\x1b]7;file:///workspace\x07\x1b]9;009;C:/workspace\x1b\\\x1b]9;notice\x07",
             "\x1b]8;;https://example.invalid\x1b\\label\x1b]8;;\x1b\\"
         )
@@ -480,6 +524,27 @@ mod tests {
     }
 
     #[test]
+    fn suppresses_vscode_properties_and_kitty_notifications() {
+        let input = concat!(
+            "\x1b]633;P;Cwd=/remote\x1b\\",
+            "\x1b]0633;P;C\\x77d=/remote;nonce\x07",
+            "\x1b]633;P\0;Cwd=/remote\x07",
+            "\x1b]99;i=probe:d=0;title\x1b\\",
+            "\x1b]099;i=probe:p=body;body\x07",
+            "\x1b]633;A\x07prompt\x1b]633;B\x1b\\",
+        )
+        .as_bytes();
+        let expected = b"\x1b]633;A\x07prompt\x1b]633;B\x1b\\";
+        for split in 0..=input.len() {
+            let mut output = TerminalOutput::new(true);
+            let mut bytes = Vec::new();
+            output.write(&mut bytes, &input[..split]).unwrap();
+            output.write(&mut bytes, &input[split..]).unwrap();
+            assert_eq!(bytes, expected, "split at {split}");
+        }
+    }
+
+    #[test]
     fn ambiguous_c1_terminators_never_expose_a_partial_selector() {
         for (input, suffix) in [
             (
@@ -500,38 +565,67 @@ mod tests {
 
     #[test]
     fn wrapped_escape_cannot_hide_a_blocked_osc() {
-        // The inner ESC is doubled by tmux and copied once by GNU Screen.
-        let data =
-            b"\x1bPtmux;\x1b\x1b]52;c;YQ==\x07\x1b\\\x1bP\x1b]8;;https://example.invalid\x07\x1b\\";
+        // tmux doubles both ESC bytes of the inner OSC, including its ST.
+        let data = concat!(
+            "\x1bPtmux;\x1b\x1b]52;c;YQ==\x1b\x1b\\wrapped\x1b\\",
+            "\x1bP\x1b]8;;https://example.invalid\x07\x1b\\",
+            "\x1b[32mvisible\x1b[0m",
+        )
+        .as_bytes();
         for split in 0..=data.len() {
             let mut output = TerminalOutput::new(true);
             let mut bytes = Vec::new();
             output.write(&mut bytes, &data[..split]).unwrap();
             output.write(&mut bytes, &data[split..]).unwrap();
-            // A bare Screen DCS opener has no final identifying its command.
-            // Keep it out of the terminal rather than emitting a partial header.
-            assert_eq!(bytes, b"\x1bPtmux;\x1b\\\x1b\\", "split at {split}");
+            assert_eq!(bytes, b"\x1b[32mvisible\x1b[0m", "split at {split}");
         }
     }
 
     #[test]
     fn preserves_complete_display_and_query_headers_including_c1_forms() {
-        for data in [
-            b"\x1b[38;2;255;255;255;48;2;123;123;123;4;1;5m".as_slice(),
-            b"\x1bP$qm\x1b\\",
-            b"\xc2\x9b6n",
-            b"\xc2\x90$qm\xc2\x9c",
-            b"\x9b6n",
-            b"\x90$qm\x9c",
-        ] {
+        let check = |data: &[u8], expected: &[u8]| {
             for split in 0..=data.len() {
                 let mut output = TerminalOutput::new(true);
                 let mut bytes = Vec::new();
                 output.write(&mut bytes, &data[..split]).unwrap();
                 output.write(&mut bytes, &data[split..]).unwrap();
-                assert_eq!(bytes, data, "split at {split}");
+                assert_eq!(bytes, expected, "split at {split}");
             }
+        };
+        for data in [
+            b"\x1b[38;2;255;255;255;48;2;123;123;123;4;1;5m".as_slice(),
+            b"\x1bP$qm\x1b\\",
+            b"\x1bP+q524742;436f\x1b\\",
+            b"\xc2\x9b6n",
+            b"\x9b6n",
+        ] {
+            check(data, data);
         }
+        check(b"\xc2\x90$qm\xc2\x9c", b"\x1bP$qm\x1b\\");
+        check(b"\x90$qm\x9c", b"\x1bP$qm\x1b\\");
+    }
+
+    #[test]
+    fn dcs_queries_are_only_emitted_after_validation_and_termination() {
+        let mut terminal = TerminalOutput::new(true);
+        let mut bytes = Vec::new();
+        terminal.write(&mut bytes, b"\x1bP$qm").unwrap();
+        assert!(bytes.is_empty());
+        terminal.write(&mut bytes, b"\x1b\\").unwrap();
+        assert_eq!(bytes, b"\x1bP$qm\x1b\\");
+        bytes.clear();
+        for data in [
+            b"\x1bP$qm\x00\x1b\\".as_slice(),
+            b"\x1bP$qm\x1b]52;c;YQ==\x07\x1b\\",
+            b"\x1bP+q524742;4\x1b\\",
+            b"\x1bP+q524742;\x1b\\",
+            b"\x1bP$qm\x18",
+        ] {
+            terminal.write(&mut bytes, data).unwrap();
+            assert!(bytes.is_empty());
+        }
+        terminal.write(&mut bytes, b"visible").unwrap();
+        assert_eq!(bytes, b"visible");
     }
 
     #[test]

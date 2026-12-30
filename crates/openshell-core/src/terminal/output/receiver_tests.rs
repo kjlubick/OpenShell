@@ -376,6 +376,74 @@ fn filtered_terminal_cannot_replay_a_hex_encoded_clipboard_macro() {
     }
 }
 
+/// Model GNU Screen copying each DCS payload to the display, then let one
+/// receiver consume those payloads in sequence without resetting its parser.
+fn screen_clipboard_dispatches(mut rendered: &[u8]) -> usize {
+    let mut display_bytes = Vec::new();
+    while let Some((start, body)) = rendered
+        .iter()
+        .enumerate()
+        .filter(|&(_, &byte)| byte == b'\x1b')
+        .find_map(|(start, _)| {
+            // Screen dispatches P even with an ESC intermediate in its buffer.
+            let tail = &rendered[start + 1..];
+            let final_byte = tail.iter().position(|byte| !(b' '..=b'/').contains(byte))?;
+            (tail[final_byte] == b'P').then_some((start, start + 2 + final_byte))
+        })
+    {
+        display_bytes.extend_from_slice(&rendered[..start]);
+        let payload = &rendered[body..];
+        let Some(end) = payload.windows(2).position(|part| part == b"\x1b\\") else {
+            return clipboard_dispatches(&display_bytes, C1Mode::Ignore);
+        };
+        display_bytes.extend_from_slice(&payload[..end]);
+        rendered = &payload[end + 2..];
+    }
+    display_bytes.extend_from_slice(rendered);
+    clipboard_dispatches(&display_bytes, C1Mode::Ignore)
+}
+
+#[test]
+fn screen_cannot_combine_fragments_into_a_clipboard_command() {
+    for opener in [b"\x1bP".as_slice(), b"\x1b(P"] {
+        for fragment in 1..CLIPBOARD_WRITE.len() {
+            let input = [
+                opener,
+                b"x",
+                &CLIPBOARD_WRITE[..fragment],
+                b"\x1b\\",
+                opener,
+                &CLIPBOARD_WRITE[fragment..],
+                b"\x1b\\",
+                VISIBLE,
+            ]
+            .concat();
+            assert_eq!(
+                screen_clipboard_dispatches(&input),
+                1,
+                "fragment {fragment}"
+            );
+            for split in 0..=input.len() {
+                let mut console = TerminalOutput::new(true);
+                let rendered = [
+                    render(&mut console, &input[..split]),
+                    render(&mut console, &input[split..]),
+                ]
+                .concat();
+                assert_eq!(
+                    screen_clipboard_dispatches(&rendered),
+                    0,
+                    "opener {opener:?}, fragment {fragment}, transport split {split}"
+                );
+                assert!(
+                    rendered.ends_with(VISIBLE),
+                    "opener {opener:?}, fragment {fragment}, transport split {split}"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn interleaved_streams_cannot_complete_a_macro_header() {
     for prefix in [

@@ -100,8 +100,9 @@ fn write_record(
     display_text: Option<fn(&str) -> Cow<'_, str>>,
 ) -> std::io::Result<()> {
     if let Some(render) = display_text {
-        if let Cow::Owned(rendered) = render(&line) {
-            line = rendered;
+        match render(&line) {
+            Cow::Borrowed(rendered) if std::ptr::eq(rendered, line.as_str()) => {}
+            rendered => line = rendered.into_owned(),
         }
     } else if line.contains(['\r', '\n']) {
         line = line.replace('\r', "\\r").replace('\n', "\\n");
@@ -156,6 +157,18 @@ mod tests {
         let buffer: Vec<u8> = Vec::new();
         let layer = OcsfShorthandLayer::new(buffer).with_non_ocsf(false);
         assert!(!layer.include_non_ocsf);
+    }
+
+    #[test]
+    fn shorthand_record_uses_borrowed_renderer_output() {
+        let mut buffer = Vec::new();
+        write_record(
+            &mut buffer,
+            String::from("  message  "),
+            Some(|line| Cow::Borrowed(line.trim())),
+        )
+        .unwrap();
+        assert_eq!(buffer, b"message\n");
     }
 
     #[test]

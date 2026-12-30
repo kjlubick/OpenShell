@@ -9,7 +9,7 @@ mod terminal_output;
 mod unix;
 #[cfg(windows)]
 mod windows;
-pub use terminal_output::run_ssh_with_terminal_output;
+pub use terminal_output::{SshChild, run_ssh_with_terminal_output};
 #[cfg(unix)]
 use unix as ipc;
 #[cfg(windows)]

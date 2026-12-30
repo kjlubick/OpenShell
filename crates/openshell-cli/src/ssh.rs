@@ -37,7 +37,9 @@ use openshell_core::upload::{
 use openshell_core::{ObjectId, driver_mounts};
 use std::fs;
 use std::future::Future;
-use std::io::{IsTerminal, Write};
+#[cfg(unix)]
+use std::io::IsTerminal;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::OnceLock;
@@ -71,6 +73,7 @@ const CONNECT_TERMINAL_STATUS_INTERVAL: Duration = Duration::from_millis(50);
 const CONNECT_RECOVERY_TIMEOUT: Duration = Duration::from_mins(1);
 const CONNECT_RETRY_INITIAL_DELAY: Duration = Duration::from_millis(250);
 const CONNECT_RETRY_MAX_DELAY: Duration = Duration::from_secs(5);
+#[cfg(unix)]
 const CONNECT_CHILD_TERMINATION_TIMEOUT: Duration = Duration::from_secs(5);
 const SSH_TRANSPORT_FAILURE_EXIT_CODE: i32 = 255;
 const SYNC_RETRY_ATTEMPTS: usize = 4;
@@ -191,7 +194,7 @@ fn ssh_base_command(proxy_command: &SandboxProxyCommand) -> Command {
     command
 }
 
-async fn wait_for_ssh(command: Command) -> Result<i32> {
+async fn wait_for_ssh(command: Command, request_pty: bool) -> Result<i32> {
     // Catch terminal signals in the parent while SSH receives the same signals
     // from the foreground process group. Unlike SIG_IGN, caught dispositions
     // reset to their defaults when the child execs, so SSH stays interruptible.
@@ -201,7 +204,7 @@ async fn wait_for_ssh(command: Command) -> Result<i32> {
     } else {
         None
     };
-    run_ssh_with_terminal_output(command, async |child| {
+    run_ssh_with_terminal_output(command, request_pty, async |child| {
         #[cfg(unix)]
         if let Some(signals) = signals.as_mut() {
             loop {
@@ -333,24 +336,25 @@ async fn terminate_and_reap_child(child: &mut Child, signal: Signal) -> Result<i
 #[cfg_attr(not(unix), allow(clippy::needless_pass_by_ref_mut))]
 async fn run_main_attach_supervised(
     command: Command,
+    request_pty: bool,
     cancellation: &mut ConnectCancellation,
-) -> Result<i32> {
+) -> Result<(i32, Duration)> {
     #[cfg(not(unix))]
     let _ = cancellation;
 
-    run_ssh_with_terminal_output(command, async |child| {
+    let started = Instant::now();
+    run_ssh_with_terminal_output(command, request_pty, async |child| {
         #[cfg(unix)]
-        {
-            tokio::select! {
-                biased;
-                status = child.wait() => Ok(process_exit_code(status.into_diagnostic()?)),
-                signal = cancellation.signals.recv() => terminate_and_reap_child(child, signal).await,
-            }
-        }
+        let code = tokio::select! {
+            biased;
+            status = child.wait() => process_exit_code(status.into_diagnostic()?),
+            signal = cancellation.signals.recv() => terminate_and_reap_child(child, signal).await?,
+        };
         #[cfg(not(unix))]
-        {
-            Ok(process_exit_code(child.wait().await.into_diagnostic()?))
-        }
+        let code = process_exit_code(child.wait().await.into_diagnostic()?);
+        // Recovery measures the attachment, which has ended even if the
+        // terminal is still receiving already-buffered output.
+        Ok((code, started.elapsed()))
     })
     .await
 }
@@ -545,11 +549,11 @@ async fn sandbox_connect_supervised(
 
         let command = main_attach_command(&proxy, main_terminal);
         let ((exit_code, elapsed), revocation_wait) = proxy
-            .run_with_admission(async {
-                let started = Instant::now();
-                let code = run_main_attach_supervised(command, &mut cancellation).await?;
-                Ok((code, started.elapsed()))
-            })
+            .run_with_admission(run_main_attach_supervised(
+                command,
+                main_terminal,
+                &mut cancellation,
+            ))
             .await?;
         let recovery_active = recovery_deadline.is_some();
         if revocation_wait.is_none() && !recovery_active {
@@ -636,7 +640,9 @@ pub(crate) async fn sandbox_connect_without_exec(
     let session = ssh_session_config(server, name, tls, workspace).await?;
     let proxy = session.prepare().await?;
     let command = main_attach_command(&proxy, session.main_terminal);
-    proxy.run(wait_for_ssh(command)).await
+    proxy
+        .run(wait_for_ssh(command, session.main_terminal))
+        .await
 }
 
 pub(crate) async fn sandbox_connect_terminal_main(
@@ -650,7 +656,9 @@ pub(crate) async fn sandbox_connect_terminal_main(
         .prepare_within(Some(TERMINAL_RELAY_REGISTRATION_TIMEOUT))
         .await?;
     let command = main_attach_command(&proxy, session.main_terminal);
-    proxy.run(wait_for_ssh(command)).await
+    proxy
+        .run(wait_for_ssh(command, session.main_terminal))
+        .await
 }
 
 pub async fn sandbox_connect_editor(
@@ -997,7 +1005,7 @@ pub async fn sandbox_exec(
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
 
-    let code = proxy.run(wait_for_ssh(ssh)).await?;
+    let code = proxy.run(wait_for_ssh(ssh, tty)).await?;
     if code != 0 {
         return Err(Report::new(SshCommandExit { code }));
     }
@@ -2857,7 +2865,7 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        assert_eq!(runtime.block_on(wait_for_ssh(command)).unwrap(), 1);
+        assert_eq!(runtime.block_on(wait_for_ssh(command, false)).unwrap(), 1);
     }
 
     #[cfg(target_os = "linux")]

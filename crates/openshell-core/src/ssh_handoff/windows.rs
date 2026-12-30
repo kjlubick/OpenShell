@@ -76,43 +76,51 @@ fn current_user_sid() -> io::Result<String> {
     Ok(sid)
 }
 
+#[allow(unsafe_code)]
+pub(super) fn private_pipe(
+    name: &str,
+    configure: impl FnOnce(&mut ServerOptions),
+) -> io::Result<NamedPipeServer> {
+    // A protected DACL grants access only to the pipe owner. The default
+    // pipe DACL also grants read access to Everyone.
+    let sid = current_user_sid()?;
+    let sddl = format!("O:{sid}D:P(A;;GA;;;{sid})\0");
+    let mut descriptor = ptr::null_mut();
+    // SAFETY: the input is NUL terminated and descriptor is a writable out pointer.
+    if unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorA(
+            sddl.as_ptr(),
+            SDDL_REVISION_1,
+            &raw mut descriptor,
+            ptr::null_mut(),
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let mut attributes = SECURITY_ATTRIBUTES {
+        nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>())
+            .expect("SECURITY_ATTRIBUTES fits a DWORD"),
+        lpSecurityDescriptor: descriptor,
+        bInheritHandle: 0,
+    };
+    let mut options = ServerOptions::new();
+    options
+        .first_pipe_instance(true)
+        .max_instances(1)
+        .reject_remote_clients(true);
+    configure(&mut options);
+    // SAFETY: the descriptor and attributes remain valid through CreateNamedPipeW.
+    let pipe =
+        unsafe { options.create_with_security_attributes_raw(name, (&raw mut attributes).cast()) };
+    // SAFETY: the conversion above allocated descriptor with LocalAlloc.
+    unsafe { LocalFree(descriptor) };
+    pipe
+}
+
 impl Listener {
-    #[allow(unsafe_code)]
     pub fn bind(id: Uuid) -> io::Result<Self> {
-        // A protected DACL grants access only to the pipe owner. The default
-        // pipe DACL also grants read access to Everyone.
-        let sid = current_user_sid()?;
-        let sddl = format!("O:{sid}D:P(A;;GA;;;{sid})\0");
-        let mut descriptor = ptr::null_mut();
-        // SAFETY: the input is NUL terminated and descriptor is a writable out pointer.
-        if unsafe {
-            ConvertStringSecurityDescriptorToSecurityDescriptorA(
-                sddl.as_ptr(),
-                SDDL_REVISION_1,
-                &raw mut descriptor,
-                ptr::null_mut(),
-            )
-        } == 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-        let mut attributes = SECURITY_ATTRIBUTES {
-            nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>())
-                .expect("SECURITY_ATTRIBUTES fits a DWORD"),
-            lpSecurityDescriptor: descriptor,
-            bInheritHandle: 0,
-        };
-        // SAFETY: the descriptor and attributes remain valid through CreateNamedPipeW.
-        let pipe = unsafe {
-            ServerOptions::new()
-                .first_pipe_instance(true)
-                .max_instances(1)
-                .reject_remote_clients(true)
-                .create_with_security_attributes_raw(address(id), (&raw mut attributes).cast())
-        };
-        // SAFETY: the conversion above allocated descriptor with LocalAlloc.
-        unsafe { LocalFree(descriptor) };
-        pipe.map(Self)
+        private_pipe(&address(id), |_| {}).map(Self)
     }
 
     pub async fn accept(self) -> io::Result<NamedPipeServer> {
