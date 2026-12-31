@@ -12,10 +12,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use miette::Result;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use openshell_ocsf::{ActivityId, AppLifecycleBuilder, SeverityId, StatusId, ocsf_emit};
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn ocsf_ctx() -> openshell_ocsf::ContextRef<'static> {
     openshell_ocsf::ctx::ctx()
 }
@@ -167,7 +167,7 @@ pub async fn start_boundary_access(
 }
 
 /// The optional SSH adapter is the only platform-specific access component.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 async fn start_optional_ssh(
     socket_path: Option<std::path::PathBuf>,
     shared_socket: bool,
@@ -223,7 +223,7 @@ async fn start_optional_ssh(
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 async fn start_optional_ssh(
     socket_path: Option<std::path::PathBuf>,
     _shared_socket: bool,
@@ -422,9 +422,9 @@ mod tests {
         assert!(terminating.load(Ordering::Acquire));
     }
 
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     #[tokio::test]
-    async fn explicit_unix_ssh_socket_is_rejected() {
+    async fn in_process_ssh_requires_a_host_key() {
         let boundary = Arc::new(AccessBoundary);
         let result = start_boundary_access(
             None,
@@ -448,9 +448,9 @@ mod tests {
         assert!(
             result
                 .err()
-                .expect("Unix SSH unsupported")
+                .expect("SSH without a host key must be rejected")
                 .to_string()
-                .contains("unsupported")
+                .contains("host key is missing")
         );
     }
 

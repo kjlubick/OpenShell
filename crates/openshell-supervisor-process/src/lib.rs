@@ -14,7 +14,7 @@ pub mod log_capture;
 pub mod log_store;
 pub mod main_session;
 pub mod skills;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub mod ssh;
 pub mod supervisor_session;
 

@@ -1210,7 +1210,7 @@ pub async fn run_sandbox_instance(
         openshell_core::grpc_client::GatewayEndpoint::new(endpoint, gateway_credentials.clone())
             .with_supported_capabilities(supported_policy_capabilities())
     });
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     let ssh_host_key = if ssh_socket_path.is_some() {
         Some(openshell_supervisor_process::ssh::parse_host_key(
             auth_bundle.ssh_host_private_key.as_ref(),
@@ -1218,7 +1218,7 @@ pub async fn run_sandbox_instance(
     } else {
         None
     };
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     let ssh_host_key = {
         if ssh_socket_path.is_some() {
             return Err(miette::miette!(

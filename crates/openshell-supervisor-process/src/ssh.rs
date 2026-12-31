@@ -6,20 +6,24 @@
 mod input;
 mod upload;
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod exec_input_tests;
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod upload_tests;
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 use openshell_sandbox_backend::test_support as rpc_test;
 
 use crate::main_session::{MainOutput, MainSession};
 #[cfg(unix)]
 use libc;
-use miette::{IntoDiagnostic, Result};
+#[cfg(unix)]
+use miette::IntoDiagnostic;
+use miette::Result;
 use openshell_core::VERSION;
+#[cfg(windows)]
+use openshell_isolation_interface::contract::BackendError;
 use openshell_ocsf::{
     ActionId, ActivityId, DispositionId, SeverityId, SshActivityBuilder, StatusId, ocsf_emit,
 };
@@ -31,11 +35,12 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
+#[cfg(unix)]
 use tokio::net::UnixListener;
 use tracing::warn;
 
 /// OCSF destination endpoint for events about this supervisor's SSH server,
-/// which listens on a Unix socket rather than a network address.
+/// which uses a Unix socket or an in-process transport.
 fn ssh_server_endpoint(listen_path: &Path) -> openshell_ocsf::Endpoint {
     openshell_ocsf::Endpoint::local_service("ssh", Some(&listen_path.display().to_string()))
 }
@@ -44,15 +49,25 @@ const NO_LOGIN_SHELL_ENV: (&str, &str) = ("OPENSHELL_NO_LOGIN_SHELL", "1");
 const MAIN_DETACH_PREFIX: u8 = 0x10;
 const MAIN_DETACH_KEY: u8 = 0x11;
 const MAIN_DETACH_EOF: u8 = 0x04;
+#[cfg(unix)]
 const SSH_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
+#[cfg(unix)]
 const SSH_PEER_TIMEOUT: Duration = Duration::from_mins(1);
+#[cfg(windows)]
+const SSH_IDENTIFICATION_TIMEOUT: Duration = Duration::from_mins(1);
 const STARTUP_DIAGNOSTIC_TIMEOUT: Duration = Duration::from_millis(50);
 
+#[cfg(unix)]
 mod peer_stream;
+#[cfg(windows)]
+mod relay_session;
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "ssh/reconnect_tests.rs"]
 mod reconnect_tests;
+
+#[cfg(all(test, windows))]
+mod windows_exec_tests;
 
 fn filter_main_detach_sequence(prefix_pending: &mut bool, data: &[u8]) -> (Vec<u8>, bool) {
     let mut forward = Vec::with_capacity(data.len() + usize::from(*prefix_pending));
@@ -80,6 +95,7 @@ fn filter_main_detach_sequence(prefix_pending: &mut bool, data: &[u8]) -> (Vec<u
 /// Perform SSH server initialization: generate a host key, build the config,
 /// and bind the Unix socket listener. Extracted so that startup errors can be
 /// forwarded through the readiness channel rather than being silently logged.
+#[cfg(unix)]
 type SshServerInit = (
     UnixListener,
     Arc<russh::server::Config>,
@@ -101,23 +117,33 @@ pub fn parse_host_key(key: Option<&openshell_core::jwt::SecretSshHostKey>) -> Re
     Ok(key)
 }
 
+fn ssh_server_config(host_key: PrivateKey) -> Arc<russh::server::Config> {
+    #[cfg(unix)]
+    let config = russh::server::Config {
+        // Peer replies keep idle attachments alive without relying on shell I/O.
+        keepalive_interval: Some(SSH_KEEPALIVE_INTERVAL),
+        keepalive_max: 3,
+        ..Default::default()
+    };
+    #[cfg(windows)]
+    let config = relay_session::without_idle_timeouts(russh::server::Config::default());
+
+    Arc::new(russh::server::Config {
+        server_id: russh::SshId::Standard(Cow::Owned(format!("SSH-2.0-OpenShell_{VERSION}"))),
+        auth_rejection_time: Duration::from_secs(1),
+        keys: vec![host_key],
+        ..config
+    })
+}
+
+#[cfg(unix)]
 fn ssh_server_init(
     listen_path: &Path,
     ca_file_paths: &Option<(PathBuf, PathBuf)>,
     shared_socket: bool,
     host_key: PrivateKey,
 ) -> Result<SshServerInit> {
-    let mut config = russh::server::Config {
-        server_id: russh::SshId::Standard(Cow::Owned(format!("SSH-2.0-OpenShell_{VERSION}"))),
-        auth_rejection_time: Duration::from_secs(1),
-        // Peer replies keep idle attachments alive without relying on shell I/O.
-        keepalive_interval: Some(SSH_KEEPALIVE_INTERVAL),
-        keepalive_max: 3,
-        ..Default::default()
-    };
-    config.keys.push(host_key);
-
-    let config = Arc::new(config);
+    let config = ssh_server_config(host_key);
     let ca_paths = ca_file_paths.as_ref().map(|p| Arc::new(p.clone()));
 
     // A driver may place the supervisor in another container, so an explicitly
@@ -164,6 +190,7 @@ fn ssh_server_init(
     Ok((listener, config, ca_paths))
 }
 
+#[cfg(unix)]
 #[allow(clippy::too_many_arguments, clippy::implicit_hasher)]
 pub async fn run_ssh_server(
     listen_path: PathBuf,
@@ -257,8 +284,10 @@ pub async fn run_ssh_server(
     }
 }
 
+#[cfg(unix)]
 const MAX_CONSECUTIVE_UNKNOWN_SSH_ACCEPT_ERRORS: u32 = 10;
 
+#[cfg(unix)]
 #[derive(Debug, PartialEq)]
 enum SshAcceptAction {
     Terminal,
@@ -268,6 +297,7 @@ enum SshAcceptAction {
     },
 }
 
+#[cfg(unix)]
 fn classify_ssh_accept_error(
     error: &std::io::Error,
     consecutive_resource_errors: &mut u32,
@@ -349,19 +379,226 @@ fn classify_ssh_accept_error(
     }
 }
 
+/// Windows has no socket hop between the relay and the SSH server: both run in
+/// the supervisor process, so each accepted relay is handed to the server as
+/// one half of an in-memory duplex stream. Nothing outside the supervisor
+/// process can reach the server. The configured socket path is only the
+/// registry key that pairs a relay with its server.
+#[cfg(windows)]
+mod in_process {
+    use std::collections::HashMap;
+    use std::io;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Mutex, OnceLock, PoisonError};
+    use tokio::io::DuplexStream;
+    use tokio::sync::mpsc;
+
+    const DUPLEX_BUFFER_BYTES: usize = 256 * 1024;
+    const ACCEPT_BACKLOG: usize = 64;
+
+    type Acceptors = Mutex<HashMap<PathBuf, mpsc::Sender<DuplexStream>>>;
+
+    fn acceptors() -> &'static Acceptors {
+        static ACCEPTORS: OnceLock<Acceptors> = OnceLock::new();
+        ACCEPTORS.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    /// Removes the server's acceptor when the server task ends, so later relays
+    /// fail instead of queueing on a dead server.
+    pub(super) struct Registration {
+        key: PathBuf,
+    }
+
+    impl Drop for Registration {
+        fn drop(&mut self) {
+            acceptors()
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&self.key);
+        }
+    }
+
+    pub(super) fn register(
+        key: &Path,
+    ) -> Result<(Registration, mpsc::Receiver<DuplexStream>), String> {
+        let mut map = acceptors().lock().unwrap_or_else(PoisonError::into_inner);
+        if map.contains_key(key) {
+            return Err(format!(
+                "an SSH server is already registered for {}",
+                key.display()
+            ));
+        }
+        let (sender, receiver) = mpsc::channel(ACCEPT_BACKLOG);
+        map.insert(key.to_path_buf(), sender);
+        Ok((
+            Registration {
+                key: key.to_path_buf(),
+            },
+            receiver,
+        ))
+    }
+
+    /// Open a connection to the in-process SSH server registered under `key`.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub async fn connect(key: &Path) -> io::Result<DuplexStream> {
+        let sender = acceptors()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(key)
+            .cloned()
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "supervisor SSH server is not running",
+                )
+            })?;
+        let (client, server) = tokio::io::duplex(DUPLEX_BUFFER_BYTES);
+        sender.send(server).await.map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::ConnectionRefused,
+                "supervisor SSH server stopped",
+            )
+        })?;
+        Ok(client)
+    }
+}
+
+#[cfg(windows)]
+#[cfg_attr(not(test), allow(unused_imports))]
+pub(crate) use in_process::connect as connect_in_process;
+
+#[cfg(all(test, windows))]
+mod in_process_tests {
+    use super::{connect_in_process, in_process};
+    use std::path::Path;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    #[test]
+    fn exit_code_to_wire_preserves_win32_status_bits() {
+        assert_eq!(super::exit_code_to_wire(0), 0);
+        assert_eq!(super::exit_code_to_wire(256), 256);
+        assert_eq!(super::exit_code_to_wire(-1_073_741_819), 0xC000_0005);
+    }
+
+    #[tokio::test]
+    async fn connections_reach_only_the_registered_server() {
+        let key = Path::new(r"C:\state\sandbox-a\supervisor-ssh");
+        let (registration, mut accepted) = in_process::register(key).expect("register");
+        assert!(
+            in_process::register(key).is_err(),
+            "a second server cannot claim the same key"
+        );
+
+        let mut client = connect_in_process(key).await.expect("connect");
+        let mut server = accepted.recv().await.expect("server receives the stream");
+        client.write_all(b"ping").await.unwrap();
+        let mut buffer = [0_u8; 4];
+        server.read_exact(&mut buffer).await.unwrap();
+        assert_eq!(&buffer, b"ping");
+
+        let other = connect_in_process(Path::new(r"C:\state\sandbox-b\supervisor-ssh")).await;
+        assert_eq!(
+            other.err().map(|error| error.kind()),
+            Some(std::io::ErrorKind::NotFound)
+        );
+
+        drop(registration);
+        let stopped = connect_in_process(key).await;
+        assert_eq!(
+            stopped.err().map(|error| error.kind()),
+            Some(std::io::ErrorKind::NotFound),
+            "a stopped server no longer accepts connections"
+        );
+    }
+}
+
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments, clippy::implicit_hasher)]
+pub async fn run_ssh_server(
+    listen_path: PathBuf,
+    ready_tx: tokio::sync::oneshot::Sender<Result<()>>,
+    _ca_file_paths: Option<(PathBuf, PathBuf)>,
+    _shared_socket: bool,
+    port_forward: Arc<openshell_sandbox_backend::BoundaryLoopbackConnector>,
+    boundary_exec: Arc<openshell_sandbox_backend::BoundaryExec>,
+    _main_session: Option<Arc<MainSession>>,
+    host_key: PrivateKey,
+) -> Result<()> {
+    let config = ssh_server_config(host_key);
+    let (_registration, mut accepted) = match in_process::register(&listen_path) {
+        Ok(registered) => {
+            let _ = ready_tx.send(Ok(()));
+            registered
+        }
+        Err(error) => {
+            let _ = ready_tx.send(Err(miette::miette!(error)));
+            return Ok(());
+        }
+    };
+    let server_endpoint = Arc::new(ssh_server_endpoint(&listen_path));
+    ocsf_emit!(
+        SshActivityBuilder::new(openshell_ocsf::ctx::ctx())
+            .dst_endpoint((*server_endpoint).clone())
+            .activity(ActivityId::Listen)
+            .severity(SeverityId::Informational)
+            .status(StatusId::Success)
+            .message("SSH server listening on the supervisor in-process transport")
+            .build()
+    );
+
+    let mut sessions = tokio::task::JoinSet::new();
+    loop {
+        tokio::select! {
+            stream = accepted.recv() => {
+                let Some(stream) = stream else { return Ok(()) };
+                let config = config.clone();
+                let port_forward = port_forward.clone();
+                let boundary_exec = boundary_exec.clone();
+                let server_endpoint = server_endpoint.clone();
+                sessions.spawn(async move {
+                    if let Err(error) = handle_connection(
+                        stream,
+                        config,
+                        port_forward,
+                        boundary_exec,
+                        None,
+                        server_endpoint.clone(),
+                        SSH_IDENTIFICATION_TIMEOUT,
+                    )
+                    .await
+                    {
+                        ocsf_emit!(
+                            SshActivityBuilder::new(openshell_ocsf::ctx::ctx())
+                                .dst_endpoint((*server_endpoint).clone())
+                                .activity(ActivityId::Fail)
+                                .severity(SeverityId::Low)
+                                .status(StatusId::Failure)
+                                .message(format!("SSH connection failed: {error}"))
+                                .build()
+                        );
+                    }
+                });
+            }
+            Some(_) = sessions.join_next() => {}
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-async fn handle_connection(
-    stream: tokio::net::UnixStream,
+async fn handle_connection<S>(
+    stream: S,
     config: Arc<russh::server::Config>,
     port_forward: Arc<openshell_sandbox_backend::BoundaryLoopbackConnector>,
     boundary_exec: Arc<openshell_sandbox_backend::BoundaryExec>,
     main_session: Option<Arc<MainSession>>,
     server_endpoint: Arc<openshell_ocsf::Endpoint>,
-    peer_timeout: Duration,
-) -> Result<()> {
-    // Access is gated by the Unix-socket filesystem permissions (root-only),
-    // not by an application-level preface. The supervisor bridges the
-    // gateway's RelayStream directly into this socket.
+    ssh_timeout: Duration,
+) -> Result<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    // Only the authenticated gateway relay can reach the Windows server.
+    // Unix retains its root-only socket permissions and peer checks.
     ocsf_emit!(
         SshActivityBuilder::new(openshell_ocsf::ctx::ctx())
             .dst_endpoint((*server_endpoint).clone())
@@ -370,14 +607,25 @@ async fn handle_connection(
             .disposition(DispositionId::Allowed)
             .severity(SeverityId::Informational)
             .status(StatusId::Success)
-            .message("SSH connection accepted on supervisor Unix socket")
+            .message(if cfg!(unix) {
+                "SSH connection accepted on supervisor Unix socket"
+            } else {
+                "SSH connection accepted on supervisor in-process transport"
+            })
             .build()
     );
 
     let handler = SshHandler::new(port_forward, boundary_exec, main_session, server_endpoint);
-    let stream = peer_stream::PeerStream::new(stream, peer_timeout);
-    russh::server::run_stream(config, stream, handler)
-        .await
+    #[cfg(unix)]
+    let session = russh::server::run_stream(
+        config,
+        peer_stream::PeerStream::new(stream, ssh_timeout),
+        handler,
+    )
+    .await;
+    #[cfg(windows)]
+    let session = relay_session::start(config, stream, handler, ssh_timeout).await;
+    session
         .map_err(|err| miette::miette!("ssh stream error: {err}"))?
         .await
         .map_err(|err| miette::miette!("ssh session error: {err}"))?;
@@ -400,6 +648,11 @@ struct ChannelState {
     input_task: Option<input::InputTask>,
     process: Option<Arc<openshell_sandbox_backend::BoundaryProcess>>,
     terminal: Option<Arc<openshell_sandbox_backend::BoundaryTerminal>>,
+    // ConPTY resizes can block, so a worker applies startup and live resizes
+    // in order while SSH handles input and disconnects. The watch channel
+    // keeps only the latest pending size as the user drags the window.
+    #[cfg(windows)]
+    resize_updates: Option<tokio::sync::watch::Sender<PtyDimensions>>,
     pty_request: Option<PtyRequest>,
     no_login_shell: bool,
     main_input_owner: Option<u64>,
@@ -410,6 +663,61 @@ struct ChannelState {
     main_input_pending: bool,
     main_detach_prefix_pending: bool,
     main_output_task: Option<tokio::task::AbortHandle>,
+}
+
+#[cfg(windows)]
+impl ChannelState {
+    fn start_resize_worker(
+        &mut self,
+        channel: ChannelId,
+        size: PtyDimensions,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        let (process, terminal) = self.process.as_ref().zip(self.terminal.as_ref())?;
+        let process_id = process.process_id().to_owned();
+        let terminal = terminal.clone();
+        let (updates, mut next_size) = tokio::sync::watch::channel(size);
+        self.resize_updates = Some(updates);
+        // One resize at a time, off the SSH handler. Only the latest pending
+        // size is retained. Dropping the channel discards that size and stops
+        // the worker once the boundary's bounded in-flight RPC returns.
+        Some(tokio::spawn(async move {
+            if next_size.has_changed().is_err() {
+                return;
+            }
+            if let Err(BackendError::Process(_)) = resize_exec_terminal(
+                channel,
+                &process_id,
+                &terminal,
+                size,
+                PtyResizeReason::Startup,
+            )
+            .await
+                && matches!(next_size.has_changed(), Ok(false))
+            {
+                // Retry only if the channel is open and no newer size is pending.
+                // The boundary client already retries transport failures.
+                let _ = resize_exec_terminal(
+                    channel,
+                    &process_id,
+                    &terminal,
+                    size,
+                    PtyResizeReason::StartupRetry,
+                )
+                .await;
+            }
+            while next_size.changed().await.is_ok() && next_size.has_changed().is_ok() {
+                let size = *next_size.borrow_and_update();
+                let _ = resize_exec_terminal(
+                    channel,
+                    &process_id,
+                    &terminal,
+                    size,
+                    PtyResizeReason::WindowChange,
+                )
+                .await;
+            }
+        }))
+    }
 }
 
 enum InputSender {
@@ -448,6 +756,23 @@ struct SshHandler {
 
 impl Drop for SshHandler {
     fn drop(&mut self) {
+        // A dropped connection (client timeout, gateway relay teardown) never
+        // delivers `channel_close`, so channel ownership of an exec process must
+        // also end here or the process would run on inside the sandbox. Limited
+        // to Windows so Linux supervisor behavior is unchanged.
+        #[cfg(windows)]
+        for state in self.channels.values_mut() {
+            if state.main_attached {
+                continue;
+            }
+            if let Some(process) = state.process.take()
+                && let Ok(runtime) = tokio::runtime::Handle::try_current()
+            {
+                runtime.spawn(async move {
+                    let _ = process.terminate().await;
+                });
+            }
+        }
         let Some(main_session) = self.main_session.as_ref() else {
             return;
         };
@@ -527,6 +852,8 @@ impl russh::server::Handler for SshHandler {
     ) -> Result<(), Self::Error> {
         if let Some(mut state) = self.channels.remove(&channel) {
             state.input_task.take();
+            #[cfg(windows)]
+            drop(state.resize_updates.take());
             if state.main_attached
                 && let Some(main_session) = self.main_session.as_ref()
             {
@@ -672,10 +999,37 @@ impl russh::server::Handler for SshHandler {
         pixel_height: u32,
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
-        let Some(state) = self.channels.get(&channel) else {
+        let Some(state) = self.channels.get_mut(&channel) else {
             warn!("window_change_request on unknown channel {channel:?}");
             return Ok(());
         };
+        #[cfg(windows)]
+        if !state.main_attached {
+            let size = PtyDimensions {
+                cols: col_width,
+                rows: row_height,
+            };
+            if !size.valid_for_mxc() {
+                tracing::debug!(
+                    ?channel,
+                    col_width,
+                    row_height,
+                    "discarded invalid MXC window change"
+                );
+                return Ok(());
+            }
+            if !state.command_started
+                && let Some(request) = state.pty_request.as_mut()
+            {
+                request.col_width = col_width;
+                request.row_height = row_height;
+                return Ok(());
+            }
+            if let Some(updates) = &state.resize_updates {
+                updates.send_replace(size);
+                return Ok(());
+            }
+        }
         if state.main_attached {
             if let Some(main_session) = self.main_session.as_ref() {
                 main_session
@@ -735,19 +1089,34 @@ impl russh::server::Handler for SshHandler {
             session.channel_failure(channel)?;
             return Ok(());
         }
-        let command = String::from_utf8_lossy(data).trim().to_string();
-        if command.is_empty() {
-            session.channel_success(channel)?;
-            return Ok(());
-        }
         let terminal = self
             .channels
             .get(&channel)
             .is_some_and(|state| state.pty_request.is_some());
-        match self
-            .start_shell(channel, session.handle(), Some(command))
-            .await
-        {
+        // For MXC the gateway sends ARGV_PREFIX followed by JSON so Windows can
+        // launch the executable with literal arguments, environment and working
+        // directory. Other supervisors receive command text for the shell.
+        #[cfg(windows)]
+        let result = {
+            let Some(payload) = data.strip_prefix(openshell_core::ssh_exec::ARGV_PREFIX.as_bytes())
+            else {
+                session.channel_failure(channel)?;
+                return Ok(());
+            };
+            self.start_mxc_argv(channel, session.handle(), payload)
+                .await
+        };
+        #[cfg(not(windows))]
+        let result = {
+            let command = String::from_utf8_lossy(data).trim().to_string();
+            if command.is_empty() {
+                session.channel_success(channel)?;
+                return Ok(());
+            }
+            self.start_shell(channel, session.handle(), Some(command))
+                .await
+        };
+        match result {
             Ok(()) => session.channel_success(channel)?,
             Err(error) => {
                 warn!(%error, ?channel, "failed to start boundary exec");
@@ -1349,6 +1718,56 @@ impl SshHandler {
         Ok(())
     }
 
+    #[cfg(windows)]
+    async fn start_mxc_argv(
+        &mut self,
+        channel: ChannelId,
+        handle: Handle,
+        payload: &[u8],
+    ) -> anyhow::Result<()> {
+        let request = serde_json::from_slice::<openshell_core::ssh_exec::SshExecArgv>(payload)
+            .map_err(|_| anyhow::anyhow!("invalid MXC exec request"))?;
+        let mut argv = request.command.into_iter();
+        let program = argv
+            .next()
+            .filter(|program| !program.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("MXC exec requires an executable"))?;
+        let state = self
+            .channels
+            .get(&channel)
+            .ok_or_else(|| anyhow::anyhow!("exec on unknown channel {channel:?}"))?;
+        let requested_size = state.pty_request.as_ref().map(|request| {
+            let (cols, rows) =
+                openshell_core::ssh_exec::pty_dimensions(request.col_width, request.row_height);
+            PtyDimensions { cols, rows }
+        });
+        if requested_size.is_some_and(|size| !size.valid_for_mxc()) {
+            anyhow::bail!("invalid MXC terminal dimensions");
+        }
+        self.start_exec_spec(
+            channel,
+            handle,
+            openshell_isolation_interface::contract::ExecSpec {
+                program,
+                args: argv.collect(),
+                shell: None,
+                runtime_helper: None,
+                env: request.environment.into_iter().collect(),
+                workdir: (!request.workdir.is_empty()).then_some(request.workdir),
+                pty: state.pty_request.is_some(),
+            },
+        )
+        .await?;
+        if let Some(size) = requested_size
+            && let Some(state) = self.channels.get_mut(&channel)
+        {
+            let _ = state.start_resize_worker(channel, size);
+        }
+        // A short-lived child can close its terminal before the resize. Any
+        // resize outcome leaves the child's output and status attached.
+        Ok(())
+    }
+
     async fn start_exec_spec(
         &mut self,
         channel: ChannelId,
@@ -1357,6 +1776,8 @@ impl SshHandler {
     ) -> anyhow::Result<()> {
         use tokio::io::AsyncReadExt;
 
+        #[cfg(windows)]
+        let requested_pty = spec.pty;
         let mut exec = self
             .boundary_exec
             .exec(spec)
@@ -1375,6 +1796,12 @@ impl SshHandler {
         }
         state.process = Some(exec.process.clone());
         state.command_started = true;
+        #[cfg(windows)]
+        if requested_pty && exec.terminal.is_none() {
+            // The channel owns the child. finish_failed_start removes it and
+            // schedules termination. This path starts no SSH I/O or status tasks.
+            anyhow::bail!("boundary returned no terminal for the requested PTY");
+        }
         state.terminal = exec.terminal.take();
         let output_status = exec.output_status.take();
 
@@ -1451,7 +1878,7 @@ impl SshHandler {
             };
             let code = match status {
                 Some(openshell_isolation_interface::contract::BoundaryExitStatus::Exited(code)) => {
-                    code.max(0).cast_unsigned()
+                    exit_code_to_wire(code)
                 }
                 Some(openshell_isolation_interface::contract::BoundaryExitStatus::Signaled(
                     signal,
@@ -1515,6 +1942,19 @@ impl SshHandler {
     }
 }
 
+/// Map a child exit code to the SSH `exit-status` value without losing bits.
+///
+/// Windows exit codes are 32-bit (for example `0xC0000005` crashes arrive as
+/// negative `i32`), and SSH carries them as `u32`. Clamping negatives to 0 would
+/// report a crashed child as a success.
+fn exit_code_to_wire(code: i32) -> u32 {
+    if cfg!(windows) {
+        code.cast_unsigned()
+    } else {
+        code.max(0).cast_unsigned()
+    }
+}
+
 async fn send_main_output(handle: &Handle, channel: ChannelId, event: MainOutput) -> bool {
     match event {
         MainOutput::Stdout(data) => handle.data(channel, data).await.is_ok(),
@@ -1551,6 +1991,70 @@ impl Default for PtyRequest {
             pixel_height: 0,
         }
     }
+}
+
+#[cfg(windows)]
+#[derive(Clone, Copy)]
+struct PtyDimensions {
+    cols: u32,
+    rows: u32,
+}
+
+#[cfg(windows)]
+impl PtyDimensions {
+    fn valid_for_mxc(self) -> bool {
+        openshell_core::ssh_exec::mxc_pty_dimensions_are_supported(self.cols, self.rows)
+    }
+}
+
+#[cfg(windows)]
+#[derive(Debug, PartialEq, Eq)]
+enum PtyResizeReason {
+    Startup,
+    StartupRetry,
+    WindowChange,
+}
+
+#[cfg(windows)]
+async fn resize_exec_terminal(
+    channel: ChannelId,
+    process_id: &str,
+    terminal: &openshell_sandbox_backend::BoundaryTerminal,
+    requested: PtyDimensions,
+    reason: PtyResizeReason,
+) -> Result<(), BackendError> {
+    let cols = to_u16(requested.cols.max(1));
+    let rows = to_u16(requested.rows.max(1));
+    let result = terminal.resize(cols, rows).await;
+    match &result {
+        Ok(()) => tracing::debug!(
+            ?channel,
+            process_id,
+            ?reason,
+            requested_cols = requested.cols,
+            requested_rows = requested.rows,
+            applied_cols = cols,
+            applied_rows = rows,
+            "resized exec PTY"
+        ),
+        Err(error)
+            if matches!(error, BackendError::Terminated(_))
+                || (reason == PtyResizeReason::Startup
+                    && matches!(error, BackendError::Process(_))) =>
+        {
+            tracing::debug!(
+                ?channel, process_id, ?reason, ?error, error_kind = ?error.kind(),
+                requested_cols = requested.cols, requested_rows = requested.rows,
+                attempted_cols = cols, attempted_rows = rows, "exec PTY resize failed"
+            );
+        }
+        Err(error) => warn!(
+            ?channel, process_id, ?reason, %error, error_kind = ?error.kind(),
+            requested_cols = requested.cols, requested_rows = requested.rows,
+            attempted_cols = cols, attempted_rows = rows, "exec PTY resize failed"
+        ),
+    }
+    result
 }
 
 fn to_u16(value: u32) -> u16 {
@@ -1620,7 +2124,7 @@ fn direct_tcpip_target(
     openshell_isolation_interface::contract::LoopbackTarget::new(ip, port).ok()
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[allow(
     clippy::doc_markdown,
     reason = "Test documentation references protocol and API identifiers."

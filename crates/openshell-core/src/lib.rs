@@ -72,6 +72,7 @@ pub mod sandbox_update;
 pub mod secrets;
 pub mod settings;
 pub mod shell;
+pub mod ssh_exec;
 pub mod ssh_handoff;
 pub mod ssh_host_key;
 pub mod supervisor_logs;
