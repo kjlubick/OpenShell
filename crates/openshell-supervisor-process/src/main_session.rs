@@ -16,7 +16,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Notify;
 use tokio::sync::watch;
 
-use openshell_isolation_interface::contract::BoundarySignal;
+use openshell_isolation_interface::contract::{BackendError, BoundarySignal};
 
 const OUTPUT_BUFFER_BYTES: usize = 1024 * 1024;
 
@@ -75,6 +75,14 @@ impl OutputLog {
     fn publish(&self, event: MainOutput) {
         let version = {
             let mut state = self.state.lock().expect("main output log lock poisoned");
+            // A remote reader can outlive the final drain deadline. Keep its
+            // late bytes from evicting the recorded exit from replay.
+            if matches!(
+                state.events.back().map(|item| &item.event),
+                Some(MainOutput::Exit(_))
+            ) {
+                return;
+            }
             let sequence = state.next_sequence;
             state.next_sequence = state
                 .next_sequence
@@ -112,6 +120,7 @@ impl OutputLog {
 #[derive(Debug)]
 struct TerminalAttachmentState {
     active: usize,
+    input_owner: Option<u64>,
     process_finished: bool,
     expectation: AttachmentExpectation,
 }
@@ -181,8 +190,9 @@ pub struct MainSession {
     terminal: bool,
     input: tokio::sync::mpsc::Sender<Vec<u8>>,
     output: Arc<OutputLog>,
-    input_owner: Mutex<Option<u64>>,
     next_owner: AtomicU64,
+    #[cfg(not(unix))]
+    exclusive_resize: tokio::sync::Mutex<()>,
     boundary_process: Option<Arc<BoundaryProcess>>,
     boundary_terminal: Option<Arc<BoundaryTerminal>>,
     readers_remaining: AtomicUsize,
@@ -190,6 +200,49 @@ pub struct MainSession {
     finished: std::sync::atomic::AtomicBool,
     terminal_attachments: Mutex<TerminalAttachmentState>,
     terminal_attachments_done: Notify,
+}
+
+/// Reserves the main terminal and its input until the SSH channel releases it.
+#[cfg(not(unix))]
+pub(crate) struct MainTerminalLease {
+    session: Arc<MainSession>,
+    owner: u64,
+}
+
+#[cfg(not(unix))]
+impl MainTerminalLease {
+    pub(crate) fn owner(&self) -> u64 {
+        self.owner
+    }
+
+    /// Detach on input EOF or output lag while the process is live.
+    /// A finished main keeps the attachment through delivery of its output and exit.
+    pub(crate) fn release_if_live(&self) -> bool {
+        self.release(true)
+    }
+
+    fn release(&self, live_only: bool) -> bool {
+        let mut state = self
+            .session
+            .terminal_attachments
+            .lock()
+            .expect("terminal attachment lock poisoned");
+        if state.input_owner != Some(self.owner) || (live_only && state.process_finished) {
+            return false;
+        }
+        state.input_owner = None;
+        state.active -= 1;
+        drop(state);
+        self.session.terminal_attachments_done.notify_waiters();
+        true
+    }
+}
+
+#[cfg(not(unix))]
+impl Drop for MainTerminalLease {
+    fn drop(&mut self) {
+        self.release(false);
+    }
 }
 
 impl MainSession {
@@ -206,8 +259,9 @@ impl MainSession {
             terminal: false,
             input,
             output: OutputLog::new(),
-            input_owner: Mutex::new(None),
             next_owner: AtomicU64::new(1),
+            #[cfg(not(unix))]
+            exclusive_resize: tokio::sync::Mutex::new(()),
             boundary_process: None,
             boundary_terminal: None,
             readers_remaining: AtomicUsize::new(0),
@@ -215,6 +269,7 @@ impl MainSession {
             finished: std::sync::atomic::AtomicBool::new(false),
             terminal_attachments: Mutex::new(TerminalAttachmentState {
                 active: 0,
+                input_owner: None,
                 process_finished: false,
                 expectation: AttachmentExpectation::None,
             }),
@@ -243,8 +298,9 @@ impl MainSession {
             terminal: terminal_mode,
             input,
             output: OutputLog::new(),
-            input_owner: Mutex::new(None),
             next_owner: AtomicU64::new(1),
+            #[cfg(not(unix))]
+            exclusive_resize: tokio::sync::Mutex::new(()),
             boundary_process: Some(process),
             boundary_terminal: terminal,
             readers_remaining: AtomicUsize::new(if terminal_mode { 1 } else { 2 }),
@@ -252,6 +308,7 @@ impl MainSession {
             finished: std::sync::atomic::AtomicBool::new(false),
             terminal_attachments: Mutex::new(TerminalAttachmentState {
                 active: 0,
+                input_owner: None,
                 process_finished: false,
                 expectation: AttachmentExpectation::None,
             }),
@@ -426,6 +483,38 @@ impl MainSession {
         Ok(())
     }
 
+    /// Reserve the terminal and its input together before exposing any output.
+    #[cfg(not(unix))]
+    pub(crate) fn begin_exclusive_terminal_attachment(
+        self: &Arc<Self>,
+    ) -> Result<(MainTerminalLease, tokio::sync::mpsc::Sender<Vec<u8>>), &'static str> {
+        if !self.terminal() {
+            return Err("canonical main process has no terminal");
+        }
+        let mut state = self
+            .terminal_attachments
+            .lock()
+            .expect("terminal attachment lock poisoned");
+        if state.process_finished && state.expectation != AttachmentExpectation::Pending {
+            return Err("canonical main process already finished");
+        }
+        if state.active != 0 || state.input_owner.is_some() {
+            return Err("main terminal is already attached; disconnect the other client and retry");
+        }
+        let owner = self.next_owner.fetch_add(1, Ordering::Relaxed);
+        state.active = 1;
+        state.input_owner = Some(owner);
+        state.expectation = AttachmentExpectation::Satisfied;
+        self.terminal_attachments_done.notify_waiters();
+        Ok((
+            MainTerminalLease {
+                session: Arc::clone(self),
+                owner,
+            },
+            self.input.clone(),
+        ))
+    }
+
     /// Release a foreground main attachment after its SSH channel closes.
     pub fn end_terminal_attachment(&self) {
         let completed = {
@@ -465,31 +554,74 @@ impl MainSession {
     }
 
     pub fn acquire_input(&self) -> Result<(u64, tokio::sync::mpsc::Sender<Vec<u8>>), &'static str> {
-        let mut owner = self.input_owner.lock().expect("main input lock poisoned");
-        if owner.is_some() {
+        let mut state = self
+            .terminal_attachments
+            .lock()
+            .expect("terminal attachment lock poisoned");
+        if state.input_owner.is_some() {
             return Err("canonical main process already has an input owner");
         }
         let id = self.next_owner.fetch_add(1, Ordering::Relaxed);
-        *owner = Some(id);
+        state.input_owner = Some(id);
         Ok((id, self.input.clone()))
     }
 
     pub fn release_input(&self, id: u64) {
-        let mut owner = self.input_owner.lock().expect("main input lock poisoned");
-        if *owner == Some(id) {
-            *owner = None;
+        let mut state = self
+            .terminal_attachments
+            .lock()
+            .expect("terminal attachment lock poisoned");
+        if state.input_owner == Some(id) {
+            state.input_owner = None;
+        }
+    }
+
+    #[cfg(not(unix))]
+    pub(crate) async fn resize_exclusive_terminal(
+        &self,
+        owner: u64,
+        columns: u32,
+        rows: u32,
+    ) -> Result<(), BackendError> {
+        // A native resize already in flight must finish before any resize from
+        // the next attachment. Queued work from a detached client is discarded.
+        let _resize = self.exclusive_resize.lock().await;
+        let should_resize = {
+            let state = self
+                .terminal_attachments
+                .lock()
+                .expect("terminal attachment lock poisoned");
+            !state.process_finished && state.input_owner == Some(owner)
+        };
+        if should_resize {
+            self.resize_boundary_terminal(columns, rows).await
+        } else {
+            Ok(())
         }
     }
 
     pub async fn resize(&self, columns: u32, rows: u32, _pixel_width: u32, _pixel_height: u32) {
+        let _ = self.resize_boundary_terminal(columns, rows).await;
+    }
+
+    async fn resize_boundary_terminal(&self, columns: u32, rows: u32) -> Result<(), BackendError> {
         if let Some(terminal) = self.boundary_terminal.as_ref() {
-            let _ = terminal
+            terminal
                 .resize(
                     u16::try_from(columns.max(1)).unwrap_or(u16::MAX),
                     u16::try_from(rows.max(1)).unwrap_or(u16::MAX),
                 )
-                .await;
+                .await
+        } else {
+            Ok(())
         }
+    }
+
+    #[cfg(not(unix))]
+    pub(crate) fn boundary_process_id(&self) -> Option<&str> {
+        self.boundary_process
+            .as_deref()
+            .map(BoundaryProcess::process_id)
     }
 
     /// Delegate process-group signaling to the isolation backend.
@@ -542,14 +674,31 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
     struct TestBoundaryTerminal {
-        size: Mutex<Option<(u16, u16)>>,
+        sizes: Mutex<Vec<(u16, u16)>>,
+        #[cfg(not(unix))]
+        first_resize: Mutex<Option<HeldResize>>,
+    }
+
+    #[cfg(not(unix))]
+    struct HeldResize {
+        entered: tokio::sync::oneshot::Sender<()>,
+        release: tokio::sync::oneshot::Receiver<()>,
     }
 
     #[async_trait::async_trait]
     impl rpc_test::BoundaryTerminal for TestBoundaryTerminal {
         async fn resize(&self, cols: u16, rows: u16) -> Result<(), BackendError> {
-            *self.size.lock().unwrap() = Some((cols, rows));
+            #[cfg(not(unix))]
+            {
+                let hold = self.first_resize.lock().unwrap().take();
+                if let Some(hold) = hold {
+                    hold.entered.send(()).expect("test awaits the held resize");
+                    hold.release.await.expect("test releases the held resize");
+                }
+            }
+            self.sizes.lock().unwrap().push((cols, rows));
             Ok(())
         }
     }
@@ -561,9 +710,7 @@ mod tests {
         let process = Arc::new(TestBoundaryProcess {
             signals: Mutex::new(Vec::new()),
         });
-        let terminal = Arc::new(TestBoundaryTerminal {
-            size: Mutex::new(None),
-        });
+        let terminal = Arc::new(TestBoundaryTerminal::default());
         let stdin: BoundaryInput = Box::new(stdin);
         let stdout: BoundaryOutput = Box::new(stdout);
         let attachment = ProcessAttachment {
@@ -588,12 +735,79 @@ mod tests {
         assert_eq!(&received, b"hello\n");
 
         session.resize(120, 40, 0, 0).await;
-        assert_eq!(*terminal.size.lock().unwrap(), Some((120, 40)));
+        assert_eq!(terminal.sizes.lock().unwrap().as_slice(), &[(120, 40)]);
         session
             .signal_boundary_group(BoundarySignal::Int)
             .await
             .unwrap();
         assert_eq!(*process.signals.lock().unwrap(), vec![BoundarySignal::Int]);
+    }
+
+    #[cfg(not(unix))]
+    #[tokio::test]
+    async fn queued_terminal_resize_checks_ownership_after_handoff() {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let (entered, resize_entered) = tokio::sync::oneshot::channel();
+            let (release_resize, release) = tokio::sync::oneshot::channel();
+            let terminal = Arc::new(TestBoundaryTerminal {
+                first_resize: Mutex::new(Some(HeldResize { entered, release })),
+                ..Default::default()
+            });
+            let session = MainSession::from_boundary(
+                ProcessAttachment {
+                    stdin: Box::new(tokio::io::sink()),
+                    stdout: Box::new(tokio::io::empty()),
+                    stderr: None,
+                    terminal: Some(rpc_test::terminal(terminal.clone())),
+                },
+                rpc_test::process(Arc::new(TestBoundaryProcess {
+                    signals: Mutex::new(Vec::new()),
+                })),
+            );
+
+            let (first, _) = session.begin_exclusive_terminal_attachment().unwrap();
+            let mut in_flight =
+                std::pin::pin!(session.resize_exclusive_terminal(first.owner(), 93, 31));
+            tokio::select! {
+                result = &mut in_flight => panic!("first resize completed before the release: {result:?}"),
+                entered = resize_entered => entered.expect("first resize reaches the boundary"),
+            }
+
+            let mut stale =
+                std::pin::pin!(session.resize_exclusive_terminal(first.owner(), 101, 37));
+            // Poll each queued operation while the first resize still holds
+            // the lock so both attempts precede its release.
+            tokio::select! {
+                biased;
+                result = &mut stale => panic!("the original owner's second resize did not queue: {result:?}"),
+                () = std::future::ready(()) => {}
+            }
+            drop(first);
+
+            let (next, _) = session.begin_exclusive_terminal_attachment().unwrap();
+            let mut incoming =
+                std::pin::pin!(session.resize_exclusive_terminal(next.owner(), 121, 41));
+            tokio::select! {
+                biased;
+                result = &mut incoming => panic!("the new owner's resize did not queue: {result:?}"),
+                () = std::future::ready(()) => {}
+            }
+
+            release_resize
+                .send(())
+                .expect("first resize waits at the boundary");
+            let (initial, discarded, replacement) = tokio::join!(in_flight, stale, incoming);
+            initial.expect("initial resize completed");
+            discarded.expect("stale resize was discarded");
+            replacement.expect("replacement resize completed");
+            assert_eq!(
+                terminal.sizes.lock().unwrap().as_slice(),
+                &[(93, 31), (121, 41)],
+                "only the first in-flight resize and the new owner's resize apply in order"
+            );
+        })
+        .await
+        .expect("queued resizes complete after handoff");
     }
 
     #[test]
@@ -605,6 +819,47 @@ mod tests {
         session.release_input(first);
         let (second, _) = session.acquire_input().expect("replacement owner");
         assert_ne!(first, second);
+    }
+
+    #[cfg(not(unix))]
+    #[tokio::test]
+    async fn terminal_eof_releases_the_lease_only_before_finish() {
+        let mut session = MainSession::inert();
+        Arc::get_mut(&mut session)
+            .expect("sole test session reference")
+            .terminal = true;
+
+        let (first, _) = session.begin_exclusive_terminal_attachment().unwrap();
+        assert!(first.release_if_live(), "live EOF releases the attachment");
+
+        let (next, _) = session.begin_exclusive_terminal_attachment().unwrap();
+        drop(first);
+        assert!(
+            session.acquire_input().is_err(),
+            "dropping a detached lease preserves the new owner"
+        );
+
+        assert!(
+            session.finish(23, false).await,
+            "wait for the active attachment to receive the exit"
+        );
+        assert!(
+            !next.release_if_live(),
+            "EOF after finish preserves the attachment for output"
+        );
+        {
+            let state = session.terminal_attachments.lock().unwrap();
+            assert_eq!(state.active, 1);
+            assert_eq!(state.input_owner, Some(next.owner()));
+        }
+
+        drop(next);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            session.wait_for_terminal_attachments(),
+        )
+        .await
+        .expect("dropping a finished lease completes delivery");
     }
 
     #[tokio::test]
@@ -695,6 +950,9 @@ mod tests {
             .finish_remote_with_timeout(19, false, std::time::Duration::from_millis(10))
             .await;
 
+        for _ in 0..=OUTPUT_BUFFER_BYTES / 4096 {
+            session.publish(MainOutput::Stdout(Bytes::from_static(&[b'x'; 4096])));
+        }
         assert!(matches!(
             output
                 .recv()

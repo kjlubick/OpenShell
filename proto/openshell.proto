@@ -3669,6 +3669,8 @@ message SupervisorHello {
   repeated string supported_capabilities = 9;
   // Supports supervisor-owned log reads on a log reverse relay.
   bool supports_log_retrieval = 10;
+  // This supervisor accepts the gateway-only main SSH relay target.
+  bool supports_main_ssh_relay = 11;
 }
 
 // Gateway accepts the supervisor session.
@@ -3795,6 +3797,8 @@ message RelayOpen {
     TcpRelayTarget tcp = 3;
     // Supervisor-owned logs, outside the workload boundary. Gateway-only.
     SupervisorLogRequest logs = 6;
+    // Require an advertised supports_main_ssh_relay before sending this target.
+    MainSshRelayTarget main_ssh = 7;
   }
   // Optional service identifier for audit/correlation.
   string service_id = 5;
@@ -3802,6 +3806,9 @@ message RelayOpen {
 
 // Built-in SSH relay target.
 message SshRelayTarget {}
+
+// Gateway-only SSH relay restricted to the existing main terminal.
+message MainSshRelayTarget {}
 
 // Internal reverse-relay operations, bound to the authenticated supervisor's
 // sandbox. Public authorization and name resolution happen at the gateway.

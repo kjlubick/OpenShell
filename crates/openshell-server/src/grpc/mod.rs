@@ -1581,6 +1581,7 @@ pub mod test_support {
             .send(SupervisorMessage {
                 payload: Some(supervisor_message::Payload::Hello(SupervisorHello {
                     supports_log_retrieval: false,
+                    supports_main_ssh_relay: false,
                     supports_service_advertisements: features == StreamFeatures::AdvertiseServices,
                     sandbox_id: sandbox_id.into(),
                     instance_id: "instance".into(),

@@ -37,12 +37,13 @@ use openshell_core::proto::{
     ExecSandboxEvent, ExecSandboxExit, ExecSandboxInput, ExecSandboxRequest, ExecSandboxStderr,
     ExecSandboxStdout, GetSandboxRequest, GetSandboxTemplateRequest, ListSandboxProvidersRequest,
     ListSandboxProvidersResponse, ListSandboxTemplatesRequest, ListSandboxTemplatesResponse,
-    ListSandboxesRequest, ListSandboxesResponse, Provider, ProviderMutationKind,
-    ResourceRequirements, ResumeSandboxRequest, RevokeSshSessionRequest, RevokeSshSessionResponse,
-    SandboxResources, SandboxResponse, SandboxSpec, SandboxStreamEvent, SandboxTemplateResponse,
-    SandboxWorkloadTemplate, SandboxWorkloadTemplateProvenance, SshRelayTarget,
-    StartSandboxRequest, StopSandboxRequest, SuspendSandboxRequest, TcpForwardFrame,
-    TcpForwardInit, TcpRelayTarget, WatchSandboxRequest, relay_open, tcp_forward_init,
+    ListSandboxesRequest, ListSandboxesResponse, MainSshRelayTarget, Provider,
+    ProviderMutationKind, ResourceRequirements, ResumeSandboxRequest, RevokeSshSessionRequest,
+    RevokeSshSessionResponse, SandboxResources, SandboxResponse, SandboxSpec, SandboxStreamEvent,
+    SandboxTemplateResponse, SandboxWorkloadTemplate, SandboxWorkloadTemplateProvenance,
+    SshRelayTarget, StartSandboxRequest, StopSandboxRequest, SuspendSandboxRequest,
+    TcpForwardFrame, TcpForwardInit, TcpRelayTarget, WatchSandboxRequest, relay_open,
+    tcp_forward_init,
 };
 use openshell_core::proto::{
     BeginRootfsTarStagingRequest, BeginRootfsTarStagingResponse, Sandbox, SandboxPhase,
@@ -4024,6 +4025,14 @@ pub(super) async fn handle_forward_tcp(
 
     let connection_guard =
         acquire_forward_connection_guard(state, &principal, &init, &sandbox).await?;
+    // Public SSH on MXC gets only the existing main terminal. Managed exec
+    // selects its separate relay after authorizing the requested command.
+    let target = match target {
+        relay_open::Target::Ssh(_) if state.compute.uses_mxc_driver() => {
+            relay_open::Target::MainSsh(MainSshRelayTarget {})
+        }
+        target => target,
+    };
     let (channel_id, relay_rx) = crate::supervisor_session::open_routed_relay_with_target(
         state,
         sandbox.object_id(),
@@ -4032,7 +4041,15 @@ pub(super) async fn handle_forward_tcp(
         std::time::Duration::from_secs(15),
     )
     .await
-    .map_err(|e| Status::unavailable(format!("supervisor relay failed: {e}")))?;
+    .map_err(|status| {
+        if matches!(target, relay_open::Target::MainSsh(_))
+            && status.code() == tonic::Code::FailedPrecondition
+        {
+            status
+        } else {
+            Status::unavailable(format!("supervisor relay failed: {status}"))
+        }
+    })?;
     super::mutation_audit::record_forward_relay(
         &sandbox,
         &channel_id,

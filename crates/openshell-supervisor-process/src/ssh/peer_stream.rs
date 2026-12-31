@@ -17,6 +17,8 @@ pub(super) struct PeerStream<S> {
     stream: S,
     timeout: Duration,
     deadline: Pin<Box<Sleep>>,
+    #[cfg(not(unix))]
+    stop: Option<tokio::sync::oneshot::Receiver<()>>,
 }
 
 impl<S> PeerStream<S> {
@@ -25,10 +27,33 @@ impl<S> PeerStream<S> {
             stream,
             timeout,
             deadline: Box::pin(tokio::time::sleep(timeout)),
+            #[cfg(not(unix))]
+            stop: None,
         }
     }
 
+    #[cfg(not(unix))]
+    pub(super) fn with_stop(mut self, stop: tokio::sync::oneshot::Receiver<()>) -> Self {
+        self.stop = Some(stop);
+        self
+    }
+
     fn poll_deadline(&mut self, cx: &mut Context<'_>) -> io::Result<()> {
+        #[cfg(not(unix))]
+        if let Some(stop) = self.stop.as_mut()
+            && let Poll::Ready(result) = Pin::new(stop).poll(cx)
+        {
+            self.stop = None;
+            // Dropping the sender during ordinary channel cleanup does not
+            // cancel the transport's final writes.
+            if result.is_ok() {
+                self.deadline.as_mut().reset(Instant::now());
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "main terminal output delivery stopped",
+                ));
+            }
+        }
         if self.deadline.as_mut().poll(cx).is_ready() {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,

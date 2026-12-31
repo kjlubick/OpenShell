@@ -1834,6 +1834,13 @@ impl ComputeRuntime {
         &self.driver_info.name
     }
 
+    /// Identify MXC for main SSH routing even when its configured key is an alias.
+    #[must_use]
+    pub(crate) fn uses_mxc_driver(&self) -> bool {
+        let advertised = &self.driver_info.driver_name;
+        advertised == "mxc" || (advertised.is_empty() && self.configured_driver_name() == "mxc")
+    }
+
     pub(crate) fn with_admission_policy(
         mut self,
         policy: openshell_core::resource_admission::DriverAdmissionConfig,
@@ -10436,6 +10443,23 @@ mod tests {
     use std::sync::{Arc, Mutex as TestMutex};
     use tokio::sync::{Notify, Semaphore, mpsc, oneshot};
     use tokio_stream::wrappers::UnboundedReceiverStream;
+
+    #[tokio::test]
+    async fn main_ssh_relay_recognizes_mxc_driver_aliases() {
+        let store = Arc::new(Store::connect("sqlite::memory:").await.unwrap());
+        let mut runtime = new_test_runtime_for_driver(store, "windows-host").await;
+        assert!(!runtime.uses_mxc_driver());
+
+        runtime.driver_info.driver_name = "mxc".to_string();
+        assert!(runtime.uses_mxc_driver());
+
+        runtime.driver_info.name = "mxc".to_string();
+        runtime.driver_info.driver_name = "docker".to_string();
+        assert!(!runtime.uses_mxc_driver());
+
+        runtime.driver_info.driver_name.clear();
+        assert!(runtime.uses_mxc_driver());
+    }
 
     fn running_sandbox(policy: SandboxRestartPolicy) -> Sandbox {
         let mut sandbox = sandbox_record("sb-1", "sandbox-a", SandboxPhase::Ready);

@@ -221,6 +221,7 @@ fn relay_target_kind(open: &RelayOpen) -> &'static str {
     match open.target.as_ref() {
         Some(relay_open::Target::Tcp(_)) => "tcp relay",
         Some(relay_open::Target::Logs(_)) => "supervisor log relay",
+        Some(relay_open::Target::MainSsh(_)) => "main SSH relay",
         Some(relay_open::Target::Ssh(_)) | None => "ssh relay",
     }
 }
@@ -235,6 +236,7 @@ fn relay_target_message(
         Some(relay_open::Target::Tcp(target)) => {
             format!("{}:{}", target.host.trim(), target.port)
         }
+        Some(relay_open::Target::MainSsh(_)) => ssh_socket_path.display().to_string(),
         Some(relay_open::Target::Ssh(_)) | None => {
             format!("unix:{}", ssh_socket_path.display())
         }
@@ -792,6 +794,7 @@ fn supervisor_hello(
         supports_config_push: true,
         supports_service_advertisements: config.app_installations.is_some(),
         supports_log_retrieval: config.logs.is_some(),
+        supports_main_ssh_relay: cfg!(windows) && !config.ssh_socket_path.as_os_str().is_empty(),
         supported_capabilities: config.supported_capabilities.clone(),
     }
 }
@@ -1091,6 +1094,7 @@ pub(crate) async fn test_bridge_ssh_relay(
         out_tx,
         "half-open-test".into(),
         Arc::new(AtomicBool::new(false)),
+        true,
     )
     .await;
 }
@@ -1313,6 +1317,7 @@ async fn handle_relay_open(
         out_tx,
         channel_id,
         terminating,
+        !matches!(relay_open.target, Some(relay_open::Target::MainSsh(_))),
     )
     .await
 }
@@ -1324,8 +1329,8 @@ async fn bridge_relay(
     out_tx: mpsc::Sender<RelayFrame>,
     channel_id: String,
     terminating: Arc<AtomicBool>,
+    allow_half_close: bool,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    // Connect to the local SSH daemon on its Unix socket.
     let (target_r, target_w) = tokio::io::split(target);
 
     debug!(
@@ -1340,6 +1345,7 @@ async fn bridge_relay(
         out_tx,
         inbound,
         &terminating,
+        allow_half_close,
     )
     .await
 }
@@ -1347,13 +1353,9 @@ async fn bridge_relay(
 /// Bridge bytes between a local target socket and an inbound `RelayFrame`
 /// stream, sending target bytes out through `out_tx`.
 ///
-/// `out_tx` is moved into the target-reading task rather than cloned. A
-/// clone would let the sender-side task's copy be dropped on target EOF
-/// while this function's own copy stayed alive until `inbound` also ended,
-/// which keeps the outbound gRPC stream open indefinitely after the target
-/// closes. Moving it in means the outbound stream (and therefore the
-/// client's view of the connection) closes as soon as the target does,
-/// regardless of whether the client side has sent anything else.
+/// The output direction owns the only outbound sender, so target EOF closes
+/// the gRPC request body. Main SSH carries stdin EOF inside its channel and
+/// closes both transport directions when either one ends.
 async fn bridge_relay_bytes<S>(
     channel_id: &str,
     mut target_r: impl AsyncRead + Unpin + Send + 'static,
@@ -1361,73 +1363,79 @@ async fn bridge_relay_bytes<S>(
     out_tx: mpsc::Sender<RelayFrame>,
     mut inbound: S,
     terminating: &AtomicBool,
+    allow_half_close: bool,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>>
 where
     S: tokio_stream::Stream<Item = Result<RelayFrame, tonic::Status>> + Unpin,
 {
-    // Target → gRPC (out_tx): read local target, forward as `RelayFrame::data`.
-    // `out_tx` is owned by this task, so dropping it on target EOF ends the
-    // outbound stream immediately, without waiting on the inbound side.
-    let target_to_grpc = tokio::spawn(async move {
-        let mut buf = vec![0u8; RELAY_CHUNK_SIZE];
-        loop {
-            match target_r.read(&mut buf).await {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    let chunk = RelayFrame {
-                        payload: Some(openshell_core::proto::relay_frame::Payload::Data(
-                            buf[..n].to_vec(),
-                        )),
-                    };
-                    if out_tx.send(chunk).await.is_err() {
-                        break;
+    let target_to_grpc = async move {
+        let forward = async {
+            let mut buf = vec![0u8; RELAY_CHUNK_SIZE];
+            loop {
+                match target_r.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let chunk = RelayFrame {
+                            payload: Some(openshell_core::proto::relay_frame::Payload::Data(
+                                buf[..n].to_vec(),
+                            )),
+                        };
+                        if out_tx.send(chunk).await.is_err() {
+                            break;
+                        }
                     }
                 }
             }
+        };
+        tokio::select! {
+            () = out_tx.closed(), if !allow_half_close => {}
+            () = forward => {}
         }
-    });
+    };
 
-    // gRPC (inbound) → target: drain inbound chunks into the local target socket.
-    let mut inbound_err: Option<String> = None;
-    while let Some(next) = inbound.next().await {
-        match next {
-            Ok(frame) => {
-                let Some(openshell_core::proto::relay_frame::Payload::Data(data)) = frame.payload
-                else {
-                    inbound_err = Some("relay inbound received non-data frame".to_string());
-                    break;
-                };
-                if data.is_empty() {
-                    continue;
+    let grpc_to_target = async move {
+        let result = loop {
+            match inbound.next().await {
+                Some(Ok(frame)) => {
+                    let Some(openshell_core::proto::relay_frame::Payload::Data(data)) =
+                        frame.payload
+                    else {
+                        break Err("relay inbound received non-data frame".to_string());
+                    };
+                    if data.is_empty() {
+                        continue;
+                    }
+                    if let Err(e) = target_w.write_all(&data).await {
+                        break Err(format!("write to target failed: {e}"));
+                    }
                 }
-                if let Err(e) = target_w.write_all(&data).await {
-                    inbound_err = Some(format!("write to target failed: {e}"));
-                    break;
-                }
-            }
-            Err(e) => {
-                if expected_transport_close_during_shutdown(&e, terminating) {
+                Some(Err(e)) if expected_transport_close_during_shutdown(&e, terminating) => {
                     debug!(
                         channel_id = %channel_id,
                         error = %e,
                         "relay bridge: inbound closed during local shutdown"
                     );
-                } else {
-                    inbound_err = Some(format!("relay inbound errored: {e}"));
+                    break Ok(());
                 }
-                break;
+                Some(Err(e)) => break Err(format!("relay inbound errored: {e}")),
+                None => break Ok(()),
             }
+        };
+        let _ = target_w.shutdown().await;
+        result
+    };
+
+    let result = if allow_half_close {
+        let ((), result) = tokio::join!(target_to_grpc, grpc_to_target);
+        result
+    } else {
+        tokio::select! {
+            biased;
+            result = grpc_to_target => result,
+            () = target_to_grpc => Ok(()),
         }
-    }
-
-    // Half-close the target socket's write side so the service sees EOF.
-    let _ = target_w.shutdown().await;
-    let _ = target_to_grpc.await;
-
-    if let Some(e) = inbound_err {
-        return Err(e.into());
-    }
-    Ok(())
+    };
+    result.map_err(Into::into)
 }
 
 async fn send_relay_open_result(
@@ -1460,6 +1468,19 @@ async fn open_target(
     match relay_open.target.as_ref() {
         Some(relay_open::Target::Logs(_)) => Err("log target requires the supervisor store".into()),
         Some(relay_open::Target::Tcp(target)) => open_tcp_target(target, port_forward).await,
+        Some(relay_open::Target::MainSsh(_)) => {
+            #[cfg(windows)]
+            {
+                if ssh_socket_path.as_os_str().is_empty() {
+                    return Err("main SSH access is not configured for this supervisor".into());
+                }
+                Ok(Box::new(
+                    crate::ssh::connect_main_in_process(ssh_socket_path).await?,
+                ))
+            }
+            #[cfg(not(windows))]
+            Err("this supervisor does not support the main SSH relay target".into())
+        }
         Some(relay_open::Target::Ssh(_)) | None => {
             if ssh_socket_path.as_os_str().is_empty() {
                 return Err("SSH access is not configured for this supervisor".into());
@@ -1535,6 +1556,9 @@ fn normalize_tcp_target_host(target: &TcpRelayTarget) -> Result<String, String> 
         Err("tcp target host must be loopback".to_string())
     }
 }
+
+#[cfg(all(test, windows))]
+mod main_relay_tests;
 
 #[cfg(test)]
 mod target_tests {
@@ -2127,7 +2151,16 @@ mod ocsf_event_tests {
 
         let terminating = AtomicBool::new(false);
         let bridge = tokio::spawn(async move {
-            bridge_relay_bytes("chan-1", target_r, target_w, out_tx, inbound, &terminating).await
+            bridge_relay_bytes(
+                "chan-1",
+                target_r,
+                target_w,
+                out_tx,
+                inbound,
+                &terminating,
+                true,
+            )
+            .await
         });
 
         remote.write_all(b"hello").await.unwrap();
@@ -2167,7 +2200,16 @@ mod ocsf_event_tests {
 
         let terminating = AtomicBool::new(false);
         let bridge = tokio::spawn(async move {
-            bridge_relay_bytes("chan-3", target_r, target_w, out_tx, inbound, &terminating).await
+            bridge_relay_bytes(
+                "chan-3",
+                target_r,
+                target_w,
+                out_tx,
+                inbound,
+                &terminating,
+                true,
+            )
+            .await
         });
 
         remote.write_all(b"ready").await.unwrap();
@@ -2204,7 +2246,16 @@ mod ocsf_event_tests {
 
         let terminating = AtomicBool::new(false);
         let bridge = tokio::spawn(async move {
-            bridge_relay_bytes("chan-2", target_r, target_w, out_tx, inbound, &terminating).await
+            bridge_relay_bytes(
+                "chan-2",
+                target_r,
+                target_w,
+                out_tx,
+                inbound,
+                &terminating,
+                true,
+            )
+            .await
         });
 
         // Client -> target.

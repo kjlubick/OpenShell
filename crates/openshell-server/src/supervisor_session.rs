@@ -68,6 +68,21 @@ pub(crate) enum SessionMode {
     Push,
 }
 
+#[derive(Clone, Copy)]
+struct SessionFeatures {
+    mode: SessionMode,
+    supports_main_ssh_relay: bool,
+}
+
+impl From<SessionMode> for SessionFeatures {
+    fn from(mode: SessionMode) -> Self {
+        Self {
+            mode,
+            supports_main_ssh_relay: false,
+        }
+    }
+}
+
 /// Initial backoff between session-availability polls in `wait_for_session`.
 const SESSION_WAIT_INITIAL_BACKOFF: Duration = Duration::from_millis(100);
 /// Maximum backoff between session-availability polls in `wait_for_session`.
@@ -320,6 +335,8 @@ enum HandoffState {
 struct LiveSession {
     handoff: HandoffState,
     supports_log_retrieval: bool,
+    // Older decoders interpret an unknown main SSH target as ordinary SSH.
+    supports_main_ssh_relay: bool,
     #[allow(dead_code)]
     sandbox_id: String,
     /// Uniquely identifies this session instance. Used by cleanup to avoid
@@ -358,6 +375,12 @@ struct LiveSession {
     /// This session's share of `openshell_server_supervisor_sessions`, released when the entry
     /// leaves the registry by any path (supersede, remove, disconnect, cleanup).
     _gauge_slot: GaugeSlot,
+}
+
+impl LiveSession {
+    fn supports_relay(&self, relay_open: &RelayOpen) -> bool {
+        self.supports_main_ssh_relay || !is_main_ssh_relay(relay_open)
+    }
 }
 
 /// Idempotency state for tool server endpoint-status reports from one live supervisor.
@@ -563,7 +586,7 @@ impl SupervisorSessionRegistry {
         shutdown: oneshot::Sender<()>,
         mode: SessionMode,
     ) -> bool {
-        self.register_term(sandbox_id, session_id, None, tx, shutdown, mode)
+        self.register_term(sandbox_id, session_id, None, tx, shutdown, mode.into())
             == Registration::Superseded
     }
 
@@ -573,16 +596,16 @@ impl SupervisorSessionRegistry {
     /// register after a later term replaced its record. A registered session
     /// of a later term therefore keeps the sandbox and this one is refused.
     /// Otherwise any previous session is replaced and told to close.
-    pub(crate) fn register_term(
+    fn register_term(
         &self,
         sandbox_id: String,
         session_id: String,
         auth_epoch: Option<CredentialEpoch>,
         tx: mpsc::Sender<GatewayMessage>,
         shutdown: oneshot::Sender<()>,
-        mode: SessionMode,
+        features: SessionFeatures,
     ) -> Registration {
-        let config = match mode {
+        let config = match features.mode {
             SessionMode::Push => Some(ConfigSessionState::new(tx.clone())),
             SessionMode::Poll => None,
         };
@@ -598,6 +621,7 @@ impl SupervisorSessionRegistry {
             LiveSession {
                 handoff: HandoffState::Unsupported,
                 supports_log_retrieval: false,
+                supports_main_ssh_relay: features.supports_main_ssh_relay,
                 sandbox_id,
                 session_id,
                 auth_epoch,
@@ -1110,12 +1134,15 @@ impl SupervisorSessionRegistry {
                     if self.admission_closed.load(Ordering::Acquire) {
                         return Err(Status::unavailable("gateway is shutting down"));
                     }
-                    if sessions
-                        .get(sandbox_id)
-                        .is_some_and(|session| session.session_id == session_id && session.handoff != HandoffState::InProgress)
+                    if let Some(session) = sessions.get(sandbox_id)
+                        && session.session_id == session_id
+                        && session.handoff != HandoffState::InProgress
                     {
+                        if !session.supports_relay(&relay_open) {
+                            return Err(main_ssh_relay_unsupported());
+                        }
                         if matches!(relay_open.target, Some(relay_open::Target::Logs(_)))
-                            && !sessions.get(sandbox_id).is_some_and(|s| s.supports_log_retrieval)
+                            && !session.supports_log_retrieval
                         {
                             return Err(Status::unimplemented("supervisor does not support supervisor-owned logging"));
                         }
@@ -1316,20 +1343,27 @@ impl SupervisorSessionRegistry {
                 break;
             };
             let sessions = self.sessions.lock().unwrap();
-            if sessions
+            let Some(session) = sessions
                 .get(sandbox_id)
-                .is_none_or(|session| session.session_id != session_id)
-            {
+                .filter(|session| session.session_id == session_id)
+            else {
                 break;
-            }
+            };
             let mut pending = self.pending_relays.lock().unwrap();
-            if let Some(pending) = pending.get_mut(&channel_id)
-                && pending.delivered_session_id.as_deref() != Some(session_id)
+            if let Some(relay) = pending.get_mut(&channel_id)
+                && relay.delivered_session_id.as_deref() != Some(session_id)
             {
-                pending.delivered_session_id = Some(session_id.to_string());
+                if !session.supports_relay(&relay.relay_open) {
+                    let PendingRelay { sender, .. } = pending
+                        .remove(&channel_id)
+                        .expect("pending relay existed before removal");
+                    let _ = sender.send(Err(main_ssh_relay_unsupported()));
+                    continue;
+                }
+                relay.delivered_session_id = Some(session_id.to_string());
                 permit.send(GatewayMessage {
                     payload: Some(gateway_message::Payload::RelayOpen(
-                        pending.relay_open.clone(),
+                        relay.relay_open.clone(),
                     )),
                 });
             }
@@ -1827,10 +1861,18 @@ pub async fn open_routed_relay_with_target(
 fn relay_kind(relay_open: &RelayOpen) -> RelayKind {
     // An absent target means SSH for compatibility with older callers.
     match relay_open.target.as_ref() {
-        Some(relay_open::Target::Ssh(_)) | None => RelayKind::Ssh,
+        Some(relay_open::Target::Ssh(_) | relay_open::Target::MainSsh(_)) | None => RelayKind::Ssh,
         Some(relay_open::Target::Tcp(_)) => RelayKind::Tcp,
         Some(relay_open::Target::Logs(_)) => RelayKind::Logs,
     }
+}
+
+fn is_main_ssh_relay(relay_open: &RelayOpen) -> bool {
+    matches!(relay_open.target, Some(relay_open::Target::MainSsh(_)))
+}
+
+fn main_ssh_relay_unsupported() -> Status {
+    Status::failed_precondition("sandbox supervisor does not support main terminal attachment")
 }
 
 /// Hand the caller a receiver that forwards the local relay's claim result unchanged, and count
@@ -1942,6 +1984,14 @@ pub async fn open_routed_relay_with_message(
                     tokio::time::sleep(backoff).await;
                     backoff = (backoff * 2).min(SESSION_WAIT_MAX_BACKOFF);
                     continue;
+                }
+                if is_main_ssh_relay(&relay_open) {
+                    // An older peer can decode the new target as absent and
+                    // route ordinary SSH. Require the local owner until peers
+                    // can negotiate support for this target.
+                    return Err(Status::failed_precondition(
+                        "main terminal attachment requires the gateway replica that owns the supervisor session",
+                    ));
                 }
                 if owner.peer_endpoint().is_none() {
                     return Err(Status::failed_precondition(format!(
@@ -2456,6 +2506,7 @@ struct ConfigPushSetup {
 struct SessionSetup {
     workspace: String,
     supports_log_retrieval: bool,
+    supports_main_ssh_relay: bool,
     advertises_services: bool,
     state: Arc<ServerState>,
     sandbox_id: String,
@@ -2477,6 +2528,7 @@ async fn accept_supervisor_session(setup: SessionSetup) -> Result<(), Status> {
     let SessionSetup {
         workspace,
         supports_log_retrieval,
+        supports_main_ssh_relay,
         advertises_services,
         state,
         sandbox_id,
@@ -2562,7 +2614,10 @@ async fn accept_supervisor_session(setup: SessionSetup) -> Result<(), Status> {
         auth_epoch,
         session_tx.clone(),
         shutdown_tx,
-        mode,
+        SessionFeatures {
+            mode,
+            supports_main_ssh_relay,
+        },
     ) {
         Registration::New => {}
         Registration::Superseded => info!(
@@ -2919,6 +2974,7 @@ pub async fn handle_connect_supervisor(
     let setup = SessionSetup {
         workspace: sandbox.object_workspace().to_string(),
         supports_log_retrieval: hello.supports_log_retrieval,
+        supports_main_ssh_relay: hello.supports_main_ssh_relay,
         advertises_services: hello.supports_service_advertisements,
         state: Arc::clone(state),
         sandbox_id,
@@ -4908,6 +4964,95 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn main_ssh_relay_requires_the_selected_supervisor_to_support_it() {
+        let registry = SupervisorSessionRegistry::new();
+        let (tx, mut rx) = mpsc::channel(4);
+        registry.register("sbx".into(), "legacy".into(), tx, make_shutdown());
+
+        let status = registry
+            .open_relay_with_target(
+                "sbx",
+                relay_open::Target::MainSsh(openshell_core::proto::MainSshRelayTarget {}),
+                String::new(),
+                Duration::from_secs(1),
+            )
+            .await
+            .expect_err("legacy supervisor must not receive a main SSH relay");
+        assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+        assert!(registry.pending_relays.lock().unwrap().is_empty());
+        assert!(matches!(
+            rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+
+        // The compatibility rule only applies to main SSH.
+        registry
+            .open_relay("sbx", Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert!(matches!(
+            rx.recv().await.unwrap().payload,
+            Some(gateway_message::Payload::RelayOpen(RelayOpen {
+                target: Some(relay_open::Target::Ssh(_)),
+                ..
+            }))
+        ));
+    }
+
+    #[tokio::test]
+    async fn pending_main_ssh_relay_is_not_replayed_to_a_legacy_supervisor() {
+        let registry = SupervisorSessionRegistry::new();
+        let (tx, mut rx) = mpsc::channel(4);
+        registry.register_term(
+            "sbx".into(),
+            "capable".into(),
+            None,
+            tx,
+            make_shutdown(),
+            SessionFeatures {
+                mode: SessionMode::Poll,
+                supports_main_ssh_relay: true,
+            },
+        );
+        let (channel_id, relay_rx) = registry
+            .open_relay_with_target(
+                "sbx",
+                relay_open::Target::MainSsh(openshell_core::proto::MainSshRelayTarget {}),
+                String::new(),
+                Duration::from_secs(1),
+            )
+            .await
+            .unwrap();
+        let Some(gateway_message::Payload::RelayOpen(open)) = rx.recv().await.unwrap().payload
+        else {
+            panic!("expected RelayOpen");
+        };
+        assert_eq!(open.channel_id, channel_id);
+        assert!(is_main_ssh_relay(&open));
+
+        let (legacy_tx, mut legacy_rx) = mpsc::channel(4);
+        registry.register(
+            "sbx".into(),
+            "legacy".into(),
+            legacy_tx.clone(),
+            make_shutdown(),
+        );
+        registry
+            .replay_pending_relays("sbx", "legacy", &legacy_tx)
+            .await;
+        assert!(matches!(
+            legacy_rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        assert!(registry.pending_relays.lock().unwrap().is_empty());
+        let status = relay_rx
+            .await
+            .unwrap()
+            .expect_err("replacement lacks capability");
+        assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+    }
+
+    #[tokio::test]
     async fn replay_pending_relays_does_not_duplicate_forward_opened_after_registration() {
         let registry = SupervisorSessionRegistry::new();
         let (tx_old, mut rx_old) = mpsc::channel(4);
@@ -5675,6 +5820,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn main_ssh_relay_does_not_fall_back_to_remote_owner() {
+        let state = crate::grpc::test_support::test_server_state().await;
+        state
+            .peer_routes
+            .store_owner("sbx-routing", &owner_at("https://127.0.0.1:1"));
+        let open = RelayOpen {
+            target: Some(relay_open::Target::MainSsh(
+                openshell_core::proto::MainSshRelayTarget {},
+            )),
+            ..peer_relay_open("main-ssh")
+        };
+
+        let status =
+            open_routed_relay_with_message(&state, "sbx-routing", open, Duration::from_secs(1))
+                .await
+                .expect_err("main SSH relay must not be forwarded to a gateway peer");
+        assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+        assert!(status.message().contains("gateway replica that owns"));
+    }
+
+    #[tokio::test]
     async fn routed_relay_metrics_count_local_targets_including_legacy_ssh() {
         let metrics = MetricsCapture::install();
         let state = crate::grpc::test_support::test_server_state().await;
@@ -6328,7 +6494,7 @@ mod tests {
                 Some(term(2)),
                 later_tx,
                 later_shutdown,
-                SessionMode::Poll,
+                SessionMode::Poll.into(),
             ),
             Registration::New
         );
@@ -6340,7 +6506,7 @@ mod tests {
                 Some(term(1)),
                 earlier_tx,
                 make_shutdown(),
-                SessionMode::Poll,
+                SessionMode::Poll.into(),
             ),
             Registration::Refused
         );
@@ -6363,7 +6529,7 @@ mod tests {
             Some(term(1)),
             earlier_tx,
             earlier_shutdown,
-            SessionMode::Poll,
+            SessionMode::Poll.into(),
         );
 
         assert_eq!(
@@ -6373,7 +6539,7 @@ mod tests {
                 Some(term(2)),
                 later_tx,
                 make_shutdown(),
-                SessionMode::Poll,
+                SessionMode::Poll.into(),
             ),
             Registration::Superseded
         );
@@ -6400,7 +6566,7 @@ mod tests {
                 first,
                 tx.clone(),
                 make_shutdown(),
-                SessionMode::Poll,
+                SessionMode::Poll.into(),
             );
             assert_eq!(
                 registry.register_term(
@@ -6409,7 +6575,7 @@ mod tests {
                     second,
                     tx,
                     make_shutdown(),
-                    SessionMode::Poll,
+                    SessionMode::Poll.into(),
                 ),
                 Registration::Superseded,
                 "{first:?} then {second:?}"
@@ -6610,7 +6776,7 @@ mod tests {
             Some(term(1)),
             tx.clone(),
             make_shutdown(),
-            SessionMode::Poll,
+            SessionMode::Poll.into(),
         );
         let (channel_id, _relay_rx) = state
             .supervisor_sessions
@@ -6625,7 +6791,7 @@ mod tests {
             Some(term(2)),
             later_tx,
             make_shutdown(),
-            SessionMode::Poll,
+            SessionMode::Poll.into(),
         );
 
         // The replaced supervisor answers before it sees its stream close.
@@ -6706,7 +6872,7 @@ mod tests {
             Some(term(1)),
             tx.clone(),
             make_shutdown(),
-            SessionMode::Poll,
+            SessionMode::Poll.into(),
         );
 
         // The takeover's supervisor connects to another replica while this

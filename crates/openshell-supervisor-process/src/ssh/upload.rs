@@ -36,6 +36,7 @@ pub(super) struct Upload {
 }
 
 impl Upload {
+    #[cfg(unix)]
     pub(super) fn new() -> Self {
         Self {
             plan: Some(PlanReader::default()),

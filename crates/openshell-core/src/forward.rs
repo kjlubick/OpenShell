@@ -943,12 +943,49 @@ pub fn shell_escape(value: &str) -> String {
 pub fn build_proxy_command(exe: &str, handle: &str, sandbox: &str, workspace: &str) -> String {
     format!(
         "{} ssh-proxy --sandbox {} --workspace {} --handoff {}",
-        shell_escape(exe),
-        shell_escape(sandbox),
-        shell_escape(workspace),
-        shell_escape(handle),
+        proxy_command_arg(exe),
+        proxy_command_arg(sandbox),
+        proxy_command_arg(workspace),
+        proxy_command_arg(handle),
     )
     .replace('%', "%%")
+}
+
+#[cfg(not(windows))]
+fn proxy_command_arg(value: &str) -> String {
+    shell_escape(value)
+}
+
+#[cfg(windows)]
+fn proxy_command_arg(value: &str) -> String {
+    // Windows OpenSSH runs the proxy with CreateProcessW. Use double quotes
+    // and escape backslashes before quotes according to Windows argv rules.
+    if !value.is_empty()
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'/' | b'-' | b'_'))
+    {
+        return value.to_string();
+    }
+    let mut quoted = String::from("\"");
+    let mut backslashes = 0;
+    for character in value.chars() {
+        if character == '\\' {
+            backslashes += 1;
+            continue;
+        }
+        let escaped = if character == '"' {
+            2 * backslashes + 1
+        } else {
+            backslashes
+        };
+        quoted.extend(std::iter::repeat_n('\\', escaped));
+        quoted.push(character);
+        backslashes = 0;
+    }
+    quoted.extend(std::iter::repeat_n('\\', 2 * backslashes));
+    quoted.push('"');
+    quoted
 }
 
 /// The `ProxyCommand` of a sandbox SSH connection, with the host-key decision
@@ -1387,6 +1424,7 @@ mod tests {
         }
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn build_proxy_command_escapes_shell_metacharacters() {
         // Attacker-controlled values in every escapable position.
@@ -1410,20 +1448,34 @@ mod tests {
 
     #[test]
     fn build_proxy_command_empty_values_quote_rather_than_vanish() {
-        // An empty value must become `''` rather than disappearing — otherwise
-        // downstream argv splitting would misalign.
         let cmd = build_proxy_command("exe", "handle", "", "");
-        assert!(cmd.contains("--sandbox ''"));
-        assert!(cmd.contains("--workspace ''"));
+        let empty = if cfg!(windows) { "\"\"" } else { "''" };
+        assert!(cmd.contains(&format!("--sandbox {empty}")));
+        assert!(cmd.contains(&format!("--workspace {empty}")));
     }
 
     #[test]
     fn build_proxy_command_contains_only_handle_and_sandbox_identity() {
-        let cmd = build_proxy_command("/opt/My %h/bin", "opaque", "sb-123", "workspace-1");
+        let (exe, quoted) = if cfg!(windows) {
+            (
+                r"C:\My Tools\100%h\openshell.exe",
+                r#""C:\My Tools\100%%h\openshell.exe""#,
+            )
+        } else {
+            ("/opt/My %h/bin", "'/opt/My %%h/bin'")
+        };
+        let cmd = build_proxy_command(exe, "opaque", "sb-123", "workspace-1");
         assert_eq!(
             cmd,
-            "'/opt/My %%h/bin' ssh-proxy --sandbox sb-123 --workspace workspace-1 --handoff opaque"
+            format!("{quoted} ssh-proxy --sandbox sb-123 --workspace workspace-1 --handoff opaque")
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn proxy_command_arg_escapes_windows_quotes_and_trailing_backslashes() {
+        assert_eq!(proxy_command_arg("space \\"), r#""space \\""#);
+        assert_eq!(proxy_command_arg("a\"b"), r#""a\"b""#);
     }
 
     const HOST_KEY_FINGERPRINT: &str = "SHA256:ZkAslGjFiUHdGf/WUL8rQvkib4PTvQatUV0OUQSncCA";
@@ -1458,6 +1510,7 @@ mod tests {
 
     /// Helper: return the concatenation of characters that appear outside
     /// POSIX single-quoted runs. Used by the metacharacter assertions above.
+    #[cfg(not(windows))]
     fn outside_single_quotes(s: &str) -> String {
         let mut out = String::new();
         let mut inside = false;

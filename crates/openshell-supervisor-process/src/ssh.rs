@@ -22,7 +22,7 @@ use libc;
 use miette::IntoDiagnostic;
 use miette::Result;
 use openshell_core::VERSION;
-#[cfg(windows)]
+#[cfg(not(unix))]
 use openshell_isolation_interface::contract::BackendError;
 use openshell_ocsf::{
     ActionId, ActivityId, DispositionId, SeverityId, SshActivityBuilder, StatusId, ocsf_emit,
@@ -49,18 +49,22 @@ const NO_LOGIN_SHELL_ENV: (&str, &str) = ("OPENSHELL_NO_LOGIN_SHELL", "1");
 const MAIN_DETACH_PREFIX: u8 = 0x10;
 const MAIN_DETACH_KEY: u8 = 0x11;
 const MAIN_DETACH_EOF: u8 = 0x04;
-#[cfg(unix)]
 const SSH_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
-#[cfg(unix)]
 const SSH_PEER_TIMEOUT: Duration = Duration::from_mins(1);
 #[cfg(windows)]
 const SSH_IDENTIFICATION_TIMEOUT: Duration = Duration::from_mins(1);
 const STARTUP_DIAGNOSTIC_TIMEOUT: Duration = Duration::from_millis(50);
+#[cfg(not(unix))]
+const MAIN_OUTPUT_STALL_TIMEOUT: Duration = Duration::from_secs(30);
 
-#[cfg(unix)]
+#[cfg(not(unix))]
+mod main_attachment;
 mod peer_stream;
 #[cfg(windows)]
 mod relay_session;
+
+#[cfg(all(test, windows))]
+use main_attachment::write_main_terminal_output;
 
 #[cfg(all(test, unix))]
 #[path = "ssh/reconnect_tests.rs"]
@@ -69,6 +73,10 @@ mod reconnect_tests;
 #[cfg(all(test, windows))]
 mod windows_exec_tests;
 
+#[cfg(all(test, windows))]
+mod windows_main_tests;
+
+#[cfg(unix)]
 fn filter_main_detach_sequence(prefix_pending: &mut bool, data: &[u8]) -> (Vec<u8>, bool) {
     let mut forward = Vec::with_capacity(data.len() + usize::from(*prefix_pending));
     for &byte in data {
@@ -118,15 +126,25 @@ pub fn parse_host_key(key: Option<&openshell_core::jwt::SecretSshHostKey>) -> Re
 }
 
 fn ssh_server_config(host_key: PrivateKey) -> Arc<russh::server::Config> {
-    #[cfg(unix)]
-    let config = russh::server::Config {
+    ssh_server_config_with_peer_probes(host_key, cfg!(unix))
+}
+
+fn ssh_server_config_with_peer_probes(
+    host_key: PrivateKey,
+    probe_peer: bool,
+) -> Arc<russh::server::Config> {
+    let mut config = russh::server::Config::default();
+    if probe_peer {
         // Peer replies keep idle attachments alive without relying on shell I/O.
-        keepalive_interval: Some(SSH_KEEPALIVE_INTERVAL),
-        keepalive_max: 3,
-        ..Default::default()
+        config.keepalive_interval = Some(SSH_KEEPALIVE_INTERVAL);
+        config.keepalive_max = 3;
+    }
+    #[cfg(not(unix))]
+    let config = if probe_peer {
+        config
+    } else {
+        relay_session::without_idle_timeouts(config)
     };
-    #[cfg(windows)]
-    let config = relay_session::without_idle_timeouts(russh::server::Config::default());
 
     Arc::new(russh::server::Config {
         server_id: russh::SshId::Standard(Cow::Owned(format!("SSH-2.0-OpenShell_{VERSION}"))),
@@ -379,13 +397,20 @@ fn classify_ssh_accept_error(
     }
 }
 
-/// Windows has no socket hop between the relay and the SSH server: both run in
-/// the supervisor process, so each accepted relay is handed to the server as
-/// one half of an in-memory duplex stream. Nothing outside the supervisor
-/// process can reach the server. The configured socket path is only the
-/// registry key that pairs a relay with its server.
-#[cfg(windows)]
+/// Selects which channel operations an authenticated in-process relay permits.
+#[cfg(not(unix))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RelayAccess {
+    ExecOnly,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    MainOnly,
+}
+
+/// Hand authenticated relays to the SSH server over in-memory duplex streams.
+/// The configured socket path is only the registry key for the server.
+#[cfg(not(unix))]
 mod in_process {
+    use super::RelayAccess;
     use std::collections::HashMap;
     use std::io;
     use std::path::{Path, PathBuf};
@@ -396,7 +421,8 @@ mod in_process {
     const DUPLEX_BUFFER_BYTES: usize = 256 * 1024;
     const ACCEPT_BACKLOG: usize = 64;
 
-    type Acceptors = Mutex<HashMap<PathBuf, mpsc::Sender<DuplexStream>>>;
+    type Connection = (DuplexStream, RelayAccess);
+    type Acceptors = Mutex<HashMap<PathBuf, mpsc::Sender<Connection>>>;
 
     fn acceptors() -> &'static Acceptors {
         static ACCEPTORS: OnceLock<Acceptors> = OnceLock::new();
@@ -420,7 +446,7 @@ mod in_process {
 
     pub(super) fn register(
         key: &Path,
-    ) -> Result<(Registration, mpsc::Receiver<DuplexStream>), String> {
+    ) -> Result<(Registration, mpsc::Receiver<Connection>), String> {
         let mut map = acceptors().lock().unwrap_or_else(PoisonError::into_inner);
         if map.contains_key(key) {
             return Err(format!(
@@ -439,8 +465,7 @@ mod in_process {
     }
 
     /// Open a connection to the in-process SSH server registered under `key`.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub async fn connect(key: &Path) -> io::Result<DuplexStream> {
+    pub(super) async fn connect(key: &Path, access: RelayAccess) -> io::Result<DuplexStream> {
         let sender = acceptors()
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -453,7 +478,7 @@ mod in_process {
                 )
             })?;
         let (client, server) = tokio::io::duplex(DUPLEX_BUFFER_BYTES);
-        sender.send(server).await.map_err(|_| {
+        sender.send((server, access)).await.map_err(|_| {
             io::Error::new(
                 io::ErrorKind::ConnectionRefused,
                 "supervisor SSH server stopped",
@@ -463,13 +488,23 @@ mod in_process {
     }
 }
 
+#[cfg(all(test, windows))]
+pub(crate) async fn connect_in_process(key: &Path) -> std::io::Result<tokio::io::DuplexStream> {
+    in_process::connect(key, RelayAccess::ExecOnly).await
+}
+
+/// Open a relay limited to the existing main terminal. The gateway authorizes
+/// this target separately from managed exec.
 #[cfg(windows)]
-#[cfg_attr(not(test), allow(unused_imports))]
-pub(crate) use in_process::connect as connect_in_process;
+pub(crate) async fn connect_main_in_process(
+    key: &Path,
+) -> std::io::Result<tokio::io::DuplexStream> {
+    in_process::connect(key, RelayAccess::MainOnly).await
+}
 
 #[cfg(all(test, windows))]
 mod in_process_tests {
-    use super::{connect_in_process, in_process};
+    use super::{RelayAccess, connect_in_process, in_process};
     use std::path::Path;
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
@@ -490,7 +525,8 @@ mod in_process_tests {
         );
 
         let mut client = connect_in_process(key).await.expect("connect");
-        let mut server = accepted.recv().await.expect("server receives the stream");
+        let (mut server, access) = accepted.recv().await.expect("server receives the stream");
+        assert!(access == RelayAccess::ExecOnly);
         client.write_all(b"ping").await.unwrap();
         let mut buffer = [0_u8; 4];
         server.read_exact(&mut buffer).await.unwrap();
@@ -521,10 +557,11 @@ pub async fn run_ssh_server(
     _shared_socket: bool,
     port_forward: Arc<openshell_sandbox_backend::BoundaryLoopbackConnector>,
     boundary_exec: Arc<openshell_sandbox_backend::BoundaryExec>,
-    _main_session: Option<Arc<MainSession>>,
+    main_session: Option<Arc<MainSession>>,
     host_key: PrivateKey,
 ) -> Result<()> {
-    let config = ssh_server_config(host_key);
+    let config = ssh_server_config(host_key.clone());
+    let main_config = ssh_server_config_with_peer_probes(host_key, true);
     let (_registration, mut accepted) = match in_process::register(&listen_path) {
         Ok(registered) => {
             let _ = ready_tx.send(Ok(()));
@@ -550,8 +587,11 @@ pub async fn run_ssh_server(
     loop {
         tokio::select! {
             stream = accepted.recv() => {
-                let Some(stream) = stream else { return Ok(()) };
-                let config = config.clone();
+                let Some((stream, access)) = stream else { return Ok(()) };
+                let (config, main_session) = match access {
+                    RelayAccess::ExecOnly => (config.clone(), None),
+                    RelayAccess::MainOnly => (main_config.clone(), main_session.clone()),
+                };
                 let port_forward = port_forward.clone();
                 let boundary_exec = boundary_exec.clone();
                 let server_endpoint = server_endpoint.clone();
@@ -561,9 +601,10 @@ pub async fn run_ssh_server(
                         config,
                         port_forward,
                         boundary_exec,
-                        None,
+                        main_session,
                         server_endpoint.clone(),
                         SSH_IDENTIFICATION_TIMEOUT,
+                        access,
                     )
                     .await
                     {
@@ -593,6 +634,7 @@ async fn handle_connection<S>(
     main_session: Option<Arc<MainSession>>,
     server_endpoint: Arc<openshell_ocsf::Endpoint>,
     ssh_timeout: Duration,
+    #[cfg(not(unix))] access: RelayAccess,
 ) -> Result<()>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
@@ -623,8 +665,27 @@ where
         handler,
     )
     .await;
-    #[cfg(windows)]
-    let session = relay_session::start(config, stream, handler, ssh_timeout).await;
+    #[cfg(not(unix))]
+    let session = {
+        let mut handler = handler;
+        handler.relay_access = access;
+        match access {
+            RelayAccess::ExecOnly => {
+                relay_session::start(config, stream, handler, ssh_timeout).await
+            }
+            RelayAccess::MainOnly => {
+                let (stop, stopped) = tokio::sync::oneshot::channel();
+                handler.stop_main_relay = Some(stop);
+                relay_session::start(
+                    config,
+                    peer_stream::PeerStream::new(stream, SSH_PEER_TIMEOUT).with_stop(stopped),
+                    handler,
+                    ssh_timeout,
+                )
+                .await
+            }
+        }
+    };
     session
         .map_err(|err| miette::miette!("ssh stream error: {err}"))?
         .await
@@ -653,16 +714,50 @@ struct ChannelState {
     // keeps only the latest pending size as the user drags the window.
     #[cfg(windows)]
     resize_updates: Option<tokio::sync::watch::Sender<PtyDimensions>>,
+    #[cfg(not(unix))]
+    windows_main: Option<main_attachment::MainAttachment>,
     pty_request: Option<PtyRequest>,
     no_login_shell: bool,
+    #[cfg(unix)]
     main_input_owner: Option<u64>,
+    #[cfg(unix)]
     main_attached: bool,
     main_read_only: bool,
     /// A writable attachment denied stdin may retry on later input. Explicit
     /// viewers and channels that sent EOF must never acquire a new lease.
+    #[cfg(unix)]
     main_input_pending: bool,
+    #[cfg(unix)]
     main_detach_prefix_pending: bool,
+    #[cfg(unix)]
     main_output_task: Option<tokio::task::AbortHandle>,
+}
+
+impl ChannelState {
+    #[cfg(unix)]
+    fn has_main_attachment(&self) -> bool {
+        self.main_attached
+    }
+
+    #[cfg(not(unix))]
+    fn has_main_attachment(&self) -> bool {
+        self.windows_main.is_some()
+    }
+
+    #[cfg(unix)]
+    fn release_main(&mut self, main: &MainSession) {
+        if let Some(task) = self.main_output_task.take() {
+            task.abort();
+        }
+        self.input_sender.take();
+        self.main_input_pending = false;
+        self.main_detach_prefix_pending = false;
+        self.main_attached = false;
+        main.end_terminal_attachment();
+        if let Some(owner) = self.main_input_owner.take() {
+            main.release_input(owner);
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -684,7 +779,7 @@ impl ChannelState {
             if next_size.has_changed().is_err() {
                 return;
             }
-            if let Err(BackendError::Process(_)) = resize_exec_terminal(
+            if resize_exec_terminal(
                 channel,
                 &process_id,
                 &terminal,
@@ -692,6 +787,8 @@ impl ChannelState {
                 PtyResizeReason::Startup,
             )
             .await
+            .as_ref()
+            .is_err_and(|error| PtyResizeReason::Startup.should_retry(error))
                 && matches!(next_size.has_changed(), Ok(false))
             {
                 // Retry only if the channel is open and no newer size is pending.
@@ -752,6 +849,12 @@ struct SshHandler {
     /// This server's endpoint, named on every SSH event it emits.
     server_endpoint: Arc<openshell_ocsf::Endpoint>,
     channels: HashMap<ChannelId, ChannelState>,
+    #[cfg(not(unix))]
+    relay_access: RelayAccess,
+    #[cfg(not(unix))]
+    main_channel_opened: bool,
+    #[cfg(not(unix))]
+    stop_main_relay: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
 impl Drop for SshHandler {
@@ -762,7 +865,7 @@ impl Drop for SshHandler {
         // to Windows so Linux supervisor behavior is unchanged.
         #[cfg(windows)]
         for state in self.channels.values_mut() {
-            if state.main_attached {
+            if state.has_main_attachment() {
                 continue;
             }
             if let Some(process) = state.process.take()
@@ -773,18 +876,12 @@ impl Drop for SshHandler {
                 });
             }
         }
-        let Some(main_session) = self.main_session.as_ref() else {
-            return;
-        };
-        for state in self.channels.values_mut() {
-            if state.main_attached {
-                main_session.end_terminal_attachment();
-            }
-            if let Some(owner) = state.main_input_owner.take() {
-                main_session.release_input(owner);
-            }
-            if let Some(task) = state.main_output_task.take() {
-                task.abort();
+        #[cfg(unix)]
+        if let Some(main_session) = self.main_session.as_ref() {
+            for state in self.channels.values_mut() {
+                if state.main_attached {
+                    state.release_main(main_session);
+                }
             }
         }
     }
@@ -803,6 +900,12 @@ impl SshHandler {
             main_session,
             server_endpoint,
             channels: HashMap::new(),
+            #[cfg(not(unix))]
+            relay_access: RelayAccess::ExecOnly,
+            #[cfg(not(unix))]
+            main_channel_opened: false,
+            #[cfg(not(unix))]
+            stop_main_relay: None,
         }
     }
 }
@@ -828,6 +931,16 @@ impl russh::server::Handler for SshHandler {
         reply: ChannelOpenHandle,
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
+        #[cfg(not(unix))]
+        if self.relay_access == RelayAccess::MainOnly {
+            if self.main_channel_opened {
+                reply
+                    .reject(ChannelOpenFailure::AdministrativelyProhibited)
+                    .await;
+                return Ok(());
+            }
+            self.main_channel_opened = true;
+        }
         let id = channel.id();
         let (_, output) = channel.split();
         self.channels.insert(
@@ -854,16 +967,11 @@ impl russh::server::Handler for SshHandler {
             state.input_task.take();
             #[cfg(windows)]
             drop(state.resize_updates.take());
+            #[cfg(unix)]
             if state.main_attached
                 && let Some(main_session) = self.main_session.as_ref()
             {
-                main_session.end_terminal_attachment();
-                if let Some(owner) = state.main_input_owner.take() {
-                    main_session.release_input(owner);
-                }
-                if let Some(task) = state.main_output_task.take() {
-                    task.abort();
-                }
+                state.release_main(main_session);
                 return Ok(());
             }
             if let Some(process) = state.process {
@@ -885,6 +993,12 @@ impl russh::server::Handler for SshHandler {
         reply: ChannelOpenHandle,
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
+        if !cfg!(unix) {
+            reply
+                .reject(ChannelOpenFailure::AdministrativelyProhibited)
+                .await;
+            return Ok(());
+        }
         // Validate port range before truncating u32 -> u16.  The SSH protocol
         // uses u32 for ports, but valid TCP ports are 0-65535.  Without this
         // check, port 65537 truncates to port 1 (privileged).
@@ -904,7 +1018,6 @@ impl russh::server::Handler for SshHandler {
                 .await;
             return Ok(());
         }
-
         let target = direct_tcpip_target(host_to_connect, port_to_connect);
         if target.is_none() {
             ocsf_emit!(SshActivityBuilder::new(openshell_ocsf::ctx::ctx())
@@ -975,7 +1088,10 @@ impl russh::server::Handler for SshHandler {
             .channels
             .get_mut(&channel)
             .ok_or_else(|| anyhow::anyhow!("pty_request on unknown channel {channel:?}"))?;
-        if state.upload.is_some() || state.command_started {
+        if state.upload.is_some()
+            || state.command_started
+            || (!cfg!(unix) && state.has_main_attachment())
+        {
             session.channel_failure(channel)?;
             return Ok(());
         }
@@ -1003,8 +1119,15 @@ impl russh::server::Handler for SshHandler {
             warn!("window_change_request on unknown channel {channel:?}");
             return Ok(());
         };
+        #[cfg(not(unix))]
+        if let Some(attachment) = &state.windows_main {
+            attachment.resize(col_width, row_height);
+            return Ok(());
+        }
+        #[cfg(not(unix))]
+        let _ = (pixel_width, pixel_height);
         #[cfg(windows)]
-        if !state.main_attached {
+        {
             let size = PtyDimensions {
                 cols: col_width,
                 rows: row_height,
@@ -1030,13 +1153,16 @@ impl russh::server::Handler for SshHandler {
                 return Ok(());
             }
         }
+        #[cfg(unix)]
         if state.main_attached {
             if let Some(main_session) = self.main_session.as_ref() {
                 main_session
                     .resize(col_width, row_height, pixel_width, pixel_height)
                     .await;
             }
-        } else if let Some(terminal) = state.terminal.as_ref()
+            return Ok(());
+        }
+        if let Some(terminal) = state.terminal.as_ref()
             && let Err(e) = terminal
                 .resize(to_u16(col_width.max(1)), to_u16(row_height.max(1)))
                 .await
@@ -1051,8 +1177,12 @@ impl russh::server::Handler for SshHandler {
         channel: ChannelId,
         session: &mut Session,
     ) -> Result<(), Self::Error> {
+        if !cfg!(unix) {
+            session.channel_failure(channel)?;
+            return Ok(());
+        }
         if self.channels.get(&channel).is_some_and(|state| {
-            state.upload.is_some() || state.command_started || state.main_attached
+            state.upload.is_some() || state.command_started || state.has_main_attachment()
         }) {
             session.channel_failure(channel)?;
             return Ok(());
@@ -1083,8 +1213,13 @@ impl russh::server::Handler for SshHandler {
         data: &[u8],
         session: &mut Session,
     ) -> Result<(), Self::Error> {
+        #[cfg(not(unix))]
+        if self.relay_access == RelayAccess::MainOnly {
+            session.channel_failure(channel)?;
+            return Ok(());
+        }
         if self.channels.get(&channel).is_some_and(|state| {
-            state.upload.is_some() || state.command_started || state.main_attached
+            state.upload.is_some() || state.command_started || state.has_main_attachment()
         }) {
             session.channel_failure(channel)?;
             return Ok(());
@@ -1126,6 +1261,17 @@ impl russh::server::Handler for SshHandler {
         Ok(())
     }
 
+    #[cfg(not(unix))]
+    async fn subsystem_request(
+        &mut self,
+        channel: ChannelId,
+        name: &str,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.request_main_attachment(channel, name, session)
+    }
+
+    #[cfg(unix)]
     async fn subsystem_request(
         &mut self,
         channel: ChannelId,
@@ -1151,10 +1297,6 @@ impl russh::server::Handler for SshHandler {
             return Ok(());
         }
         if name == "openshell-main" {
-            let Some(state) = self.channels.get(&channel) else {
-                session.channel_failure(channel)?;
-                return Ok(());
-            };
             // Supervisor diagnostics bypass the PTY's output processing. SSH
             // puts terminal clients in raw mode, so send the carriage return too.
             let line_ending = if state.pty_request.is_some() {
@@ -1162,15 +1304,15 @@ impl russh::server::Handler for SshHandler {
             } else {
                 "\n"
             };
-            let main_session = self
+            let main = self
                 .main_session
                 .clone()
-                .ok_or("no main session is available")
-                .and_then(|main_session| {
-                    main_session.begin_terminal_attachment()?;
-                    Ok(main_session)
-                });
-            let main_session = match main_session {
+                .ok_or("no main session is available");
+            let main_session = match main.and_then(|main| {
+                main.begin_terminal_attachment()?;
+                state.main_attached = true;
+                Ok(main)
+            }) {
                 Ok(main_session) => main_session,
                 Err(error) => {
                     // The subsystem is supported, but its terminal is unavailable.
@@ -1190,37 +1332,34 @@ impl russh::server::Handler for SshHandler {
                     return Ok(());
                 }
             };
-            let state = self
-                .channels
-                .get_mut(&channel)
-                .expect("main channel existence checked above");
-            state.main_attached = true;
-            if let Some(pty) = state.pty_request.take() {
-                main_session
-                    .resize(
-                        pty.col_width,
-                        pty.row_height,
-                        pty.pixel_width,
-                        pty.pixel_height,
-                    )
-                    .await;
-            }
-            let (input, warning) = if state.main_read_only {
-                (None, None)
-            } else {
-                match main_session.acquire_input() {
-                    Ok((owner, input)) => {
-                        state.main_input_owner = Some(owner);
-                        (Some(InputSender::Main(input)), None)
-                    }
-                    Err(error) => (None, Some(error)),
+            let warning = {
+                if let Some(pty) = state.pty_request.take() {
+                    main_session
+                        .resize(
+                            pty.col_width,
+                            pty.row_height,
+                            pty.pixel_width,
+                            pty.pixel_height,
+                        )
+                        .await;
                 }
+                let (input, warning) = if state.main_read_only {
+                    (None, None)
+                } else {
+                    match main_session.acquire_input() {
+                        Ok((owner, input)) => {
+                            state.main_input_owner = Some(owner);
+                            (Some(InputSender::Main(input)), None)
+                        }
+                        Err(error) => (None, Some(error)),
+                    }
+                };
+                state.main_input_pending = warning.is_some();
+                state.input_sender = input;
+                warning
             };
-            state.main_input_pending = warning.is_some();
-            state.input_sender = input;
             state.main_detach_prefix_pending = false;
             let mut output = main_session.subscribe();
-            let terminal_delivery = main_session.clone();
             let handle = session.handle();
             session.channel_success(channel)?;
             if let Some(error) = warning {
@@ -1236,13 +1375,15 @@ impl russh::server::Handler for SshHandler {
                 loop {
                     match output.recv().await {
                         Ok(MainOutput::Exit(code)) => {
-                            terminal_delivery.wait_for_terminal_reported().await;
+                            main_session.wait_for_terminal_reported().await;
                             let _ =
                                 send_main_output(&handle, channel, MainOutput::Exit(code)).await;
                             break;
                         }
                         Ok(event) => {
-                            let _ = send_main_output(&handle, channel, event).await;
+                            if !send_main_output(&handle, channel, event).await {
+                                break;
+                            }
                         }
                         Err(error) => {
                             let _ = handle
@@ -1345,7 +1486,15 @@ impl russh::server::Handler for SshHandler {
             warn!("data on unknown channel {channel:?}");
             return Ok(());
         };
-        if !state.main_attached {
+        #[cfg(not(unix))]
+        if let Some(attachment) = state.windows_main.as_mut() {
+            return match attachment.receive(data) {
+                Ok(false) => Ok(()),
+                Ok(true) => self.end_main_input(channel, session, None),
+                Err(error) => self.end_main_input(channel, session, Some(error)),
+            };
+        }
+        if !state.has_main_attachment() {
             // Russh replenishes receive credit before this callback. Waiting
             // for space here would block signals, close, and output credit on
             // the same SSH connection. Reject overflow before copying input.
@@ -1356,48 +1505,49 @@ impl russh::server::Handler for SshHandler {
             }
             return Ok(());
         }
-        // A viewer has no process stdin to interrupt. Ctrl-C closes only its
-        // attachment; the input owner's Ctrl-C still reaches the process.
-        if state.main_attached && state.main_input_owner.is_none() && data.contains(&0x03) {
-            self.close_main_attachment(channel, session.handle(), None)
-                .await;
-            return Ok(());
-        }
-        let denied_prefix = state.main_input_pending && state.main_detach_prefix_pending;
-        let (mut forward, detach) = if state.main_attached {
-            filter_main_detach_sequence(&mut state.main_detach_prefix_pending, data)
-        } else {
-            (data.to_vec(), false)
-        };
-        // Remember a denied viewer's prefix only to recognize split detach
-        // sequences. It must not become process input when a later frame wins
-        // the lease: that earlier keystroke was sent without write ownership.
-        if denied_prefix && forward.first() == Some(&MAIN_DETACH_PREFIX) {
-            forward.remove(0);
-        }
-        // A reconnect can precede detection of the old connection's failure.
-        // Retry only on new input, using the same exclusive acquisition as a
-        // fresh attachment. Detach keys retain their read-only behavior.
-        if state.main_attached
-            && state.main_input_pending
-            && !state.main_read_only
-            && !detach
-            && !forward.is_empty()
-            && let Some(main_session) = self.main_session.as_ref()
-            && !main_session.finished()
-            && let Ok((owner, input)) = main_session.acquire_input()
+        #[cfg(unix)]
         {
-            state.main_input_owner = Some(owner);
-            state.input_sender = Some(InputSender::Main(input));
-            state.main_input_pending = false;
-            session.extended_data(channel, 1, b"openshell: input enabled\r\n".to_vec())?;
-        }
-        let error = (!forward.is_empty())
-            .then(|| state.input_sender.as_ref()?.send(forward).err())
-            .flatten();
-        if state.main_attached && (detach || error.is_some()) {
-            self.close_main_attachment(channel, session.handle(), error)
-                .await;
+            // A viewer has no process stdin to interrupt. Ctrl-C closes only its
+            // attachment; the input owner's Ctrl-C still reaches the process.
+            if state.main_attached && state.input_sender.is_none() && data.contains(&0x03) {
+                self.close_main_attachment(channel, session, None).await?;
+                return Ok(());
+            }
+            let denied_prefix = state.main_input_pending && state.main_detach_prefix_pending;
+            let (mut forward, detach) = if state.main_attached {
+                filter_main_detach_sequence(&mut state.main_detach_prefix_pending, data)
+            } else {
+                (data.to_vec(), false)
+            };
+            // Remember a denied viewer's prefix only to recognize split detach
+            // sequences. It must not become process input when a later frame wins
+            // the lease: that earlier keystroke was sent without write ownership.
+            if denied_prefix && forward.first() == Some(&MAIN_DETACH_PREFIX) {
+                forward.remove(0);
+            }
+            // A reconnect can precede detection of the old connection's failure.
+            // Retry only on new input, using the same exclusive acquisition as a
+            // fresh attachment. Detach keys retain their read-only behavior.
+            if state.main_attached
+                && state.main_input_pending
+                && !state.main_read_only
+                && !detach
+                && !forward.is_empty()
+                && let Some(main_session) = self.main_session.as_ref()
+                && !main_session.finished()
+                && let Ok((owner, input)) = main_session.acquire_input()
+            {
+                state.main_input_owner = Some(owner);
+                state.input_sender = Some(InputSender::Main(input));
+                state.main_input_pending = false;
+                session.extended_data(channel, 1, b"openshell: input enabled\r\n".to_vec())?;
+            }
+            let error = (!forward.is_empty())
+                .then(|| state.input_sender.as_ref()?.send(forward).err())
+                .flatten();
+            if state.main_attached && (detach || error.is_some()) {
+                self.close_main_attachment(channel, session, error).await?;
+            }
         }
         Ok(())
     }
@@ -1407,6 +1557,10 @@ impl russh::server::Handler for SshHandler {
         channel: ChannelId,
         session: &mut Session,
     ) -> Result<(), Self::Error> {
+        #[cfg(not(unix))]
+        if self.relay_access == RelayAccess::MainOnly {
+            return self.end_main_input(channel, session, None);
+        }
         if self
             .channels
             .get(&channel)
@@ -1419,6 +1573,7 @@ impl russh::server::Handler for SshHandler {
         // closes stdin. Commands such as `cat | tar xf -` need this half-close
         // to finish while their output remains available to the SSH client.
         if let Some(state) = self.channels.get_mut(&channel) {
+            #[cfg(unix)]
             if state.main_attached
                 && let Some(owner) = state.main_input_owner.take()
                 && let Some(main_session) = self.main_session.as_ref()
@@ -1429,8 +1584,11 @@ impl russh::server::Handler for SshHandler {
                 main_session.release_input(owner);
             }
             state.input_sender.take();
-            state.main_input_pending = false;
-            state.main_detach_prefix_pending = false;
+            #[cfg(unix)]
+            {
+                state.main_input_pending = false;
+                state.main_detach_prefix_pending = false;
+            }
         } else {
             warn!("channel_eof on unknown channel {channel:?}");
         }
@@ -1460,6 +1618,13 @@ impl russh::server::Handler for SshHandler {
         signal: Sig,
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
+        #[cfg(not(unix))]
+        if self.relay_access == RelayAccess::MainOnly {
+            // Raw Ctrl-C is sent as input. Do not allow out-of-band signals to
+            // stop a main process through its attachment.
+            return Ok(());
+        }
+        #[cfg(unix)]
         if self
             .channels
             .get(&channel)
@@ -1902,31 +2067,20 @@ impl SshHandler {
         Ok(())
     }
 
+    #[cfg(unix)]
     async fn close_main_attachment(
         &mut self,
         channel: ChannelId,
-        handle: Handle,
+        session: &mut Session,
         error: Option<&str>,
-    ) {
-        if let Some(state) = self.channels.get_mut(&channel) {
-            if state.main_attached {
-                if let Some(main_session) = self.main_session.as_ref() {
-                    main_session.end_terminal_attachment();
-                }
-                state.main_attached = false;
-            }
-            if let Some(owner) = state.main_input_owner.take()
-                && let Some(main_session) = self.main_session.as_ref()
-            {
-                main_session.release_input(owner);
-            }
-            state.input_sender.take();
-            state.main_input_pending = false;
-            state.main_detach_prefix_pending = false;
-            if let Some(task) = state.main_output_task.take() {
-                task.abort();
-            }
+    ) -> anyhow::Result<()> {
+        if let Some(state) = self.channels.get_mut(&channel)
+            && state.main_attached
+            && let Some(main_session) = self.main_session.as_ref()
+        {
+            state.release_main(main_session);
         }
+        let handle = session.handle();
         if let Some(error) = error {
             let _ = handle
                 .extended_data(
@@ -1939,6 +2093,7 @@ impl SshHandler {
         let _ = handle.eof(channel).await;
         let _ = handle.exit_status_request(channel, 0).await;
         let _ = handle.close(channel).await;
+        Ok(())
     }
 }
 
@@ -1962,7 +2117,7 @@ async fn send_main_output(handle: &Handle, channel: ChannelId, event: MainOutput
         MainOutput::Exit(code) => {
             let eof = handle.eof(channel).await.is_ok();
             let status = handle
-                .exit_status_request(channel, code.max(0).unsigned_abs())
+                .exit_status_request(channel, exit_code_to_wire(code))
                 .await
                 .is_ok();
             let close = handle.close(channel).await.is_ok();
@@ -1993,7 +2148,7 @@ impl Default for PtyRequest {
     }
 }
 
-#[cfg(windows)]
+#[cfg(not(unix))]
 #[derive(Clone, Copy)]
 struct PtyDimensions {
     cols: u32,
@@ -2007,12 +2162,19 @@ impl PtyDimensions {
     }
 }
 
-#[cfg(windows)]
-#[derive(Debug, PartialEq, Eq)]
+#[cfg(not(unix))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PtyResizeReason {
     Startup,
     StartupRetry,
     WindowChange,
+}
+
+#[cfg(not(unix))]
+impl PtyResizeReason {
+    fn should_retry(&self, error: &BackendError) -> bool {
+        *self == Self::Startup && matches!(error, BackendError::Process(_))
+    }
 }
 
 #[cfg(windows)]
@@ -2037,24 +2199,42 @@ async fn resize_exec_terminal(
             applied_rows = rows,
             "resized exec PTY"
         ),
-        Err(error)
-            if matches!(error, BackendError::Terminated(_))
-                || (reason == PtyResizeReason::Startup
-                    && matches!(error, BackendError::Process(_))) =>
-        {
-            tracing::debug!(
-                ?channel, process_id, ?reason, ?error, error_kind = ?error.kind(),
-                requested_cols = requested.cols, requested_rows = requested.rows,
-                attempted_cols = cols, attempted_rows = rows, "exec PTY resize failed"
-            );
-        }
-        Err(error) => warn!(
-            ?channel, process_id, ?reason, %error, error_kind = ?error.kind(),
-            requested_cols = requested.cols, requested_rows = requested.rows,
-            attempted_cols = cols, attempted_rows = rows, "exec PTY resize failed"
+        Err(error) => log_pty_resize_failure(
+            channel,
+            Some(process_id),
+            requested,
+            reason,
+            error,
+            "exec PTY resize failed",
         ),
     }
     result
+}
+
+#[cfg(not(unix))]
+fn log_pty_resize_failure(
+    channel: ChannelId,
+    process_id: Option<&str>,
+    requested: PtyDimensions,
+    reason: PtyResizeReason,
+    error: &BackendError,
+    message: &'static str,
+) {
+    let cols = to_u16(requested.cols.max(1));
+    let rows = to_u16(requested.rows.max(1));
+    if matches!(error, BackendError::Terminated(_)) || reason.should_retry(error) {
+        tracing::debug!(
+            ?channel, process_id, ?reason, ?error, error_kind = ?error.kind(),
+            requested_cols = requested.cols, requested_rows = requested.rows,
+            attempted_cols = cols, attempted_rows = rows, "{message}"
+        );
+    } else {
+        warn!(
+            ?channel, process_id, ?reason, %error, error_kind = ?error.kind(),
+            requested_cols = requested.cols, requested_rows = requested.rows,
+            attempted_cols = cols, attempted_rows = rows, "{message}"
+        );
+    }
 }
 
 fn to_u16(value: u32) -> u16 {

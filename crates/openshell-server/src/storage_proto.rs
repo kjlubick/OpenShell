@@ -262,8 +262,9 @@ mod tests {
     // JWT Bearer adds strategy 8 and profile fields 8 and 9. Public profiles
     // and durable refresh rows share the JwtBearerScopePlacement enum.
     // Provisioning-event imports add a public-only relay operation.
+    // Main SSH adds a dedicated supervisor relay target and capability.
     const PUBLIC_RPC_SCHEMA_SHA256: &str =
-        "37102329aa7047ff7591a9d7e4c00d726bafa54cd9a2a2fd7c2f92233b9232c4";
+        "aeda6c7a95bb1cd5b999d111a777d3396d4ad233fd3b30201206d8d3252ad09f";
     // The storage.v2 refresh root adds retired handles and the first mint's
     // provider revision. All fields from the prior root retain their wire tags.
     // Fields 119 and 120 pin the JWT audience and scope placement at configuration.
@@ -833,7 +834,7 @@ mod tests {
                 overlap_hash.as_str(),
             ),
             (
-                (378, 34),
+                (379, 34),
                 (105, 24),
                 (89, 24),
                 PUBLIC_RPC_SCHEMA_SHA256,

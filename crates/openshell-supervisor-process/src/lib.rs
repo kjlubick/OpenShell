@@ -18,5 +18,8 @@ pub mod skills;
 pub mod ssh;
 pub mod supervisor_session;
 
+#[cfg(all(test, windows))]
+mod main_test_support;
+
 #[cfg(unix)]
 mod unix_socket;
