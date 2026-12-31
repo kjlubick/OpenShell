@@ -1402,7 +1402,7 @@ async fn sandbox_create_boxed(
                 eprintln!(
                     "{} failed to set approval mode '{approval_mode}' on sandbox '{sandbox_name}': {}\n  retry with: openshell settings set {sandbox_name} proposal_approval_mode {approval_mode}",
                     "warning:".yellow().bold(),
-                    status.message(),
+                    escape_text(status.message()),
                 );
             }
         }
@@ -1636,13 +1636,14 @@ async fn sandbox_create_boxed(
                 }
             }
             Some(openshell_core::proto::sandbox_stream_event::Payload::Warning(w)) => {
+                let message = escape_text(&w.message);
                 match &display {
                     ProgressOutput::Interactive(d) => {
-                        d.println(&format!("  {} {}", "!".yellow().bold(), w.message.yellow()));
+                        d.println(&format!("  {} {}", "!".yellow().bold(), message.yellow()));
                     }
                     ProgressOutput::Plain | ProgressOutput::Silent => {
                         let ts = format_timestamp(provision_start.elapsed());
-                        eprintln!("  {} {} {}", ts.dimmed(), "WARN".yellow(), w.message);
+                        eprintln!("  {} {} {}", ts.dimmed(), "WARN".yellow(), message);
                     }
                 }
             }
@@ -5521,7 +5522,8 @@ fn lifecycle_phase_error(
         let detail = provisioning_blocker_message(sandbox.status.as_ref())
             .unwrap_or_else(|| "sandbox entered Error".to_string());
         return Some(miette!(
-            "{detail} while waiting for {}",
+            "{} while waiting for {}",
+            escape_text(&detail),
             phase_name(target as i32)
         ));
     }

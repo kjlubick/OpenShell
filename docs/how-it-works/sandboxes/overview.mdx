@@ -374,12 +374,24 @@ Run `exit` or press `Ctrl-D` to close this separate shell.
 OpenShell allocates a TTY automatically when both stdin and stdout are terminals. Force the behavior with `--tty` or disable it with `--no-tty`.
 
 When `sandbox exec` or a sandbox SSH attachment writes to a local UTF-8
-terminal, OpenShell filters sandbox clipboard requests and terminal title and
-working-directory updates. Hyperlink labels stay visible as plain text. The
-filter also blocks terminal macros, multiplexer passthrough, Sixel graphics,
-and recognized desktop notification commands. Standard styling, cursor
-controls, and supported display queries still work. Redirected stdout and
-stderr preserve the original bytes in either TTY mode.
+terminal, OpenShell filters clipboard operations, including Kitty clipboard
+transfers, and requests to change terminal titles or working directories.
+Hyperlink labels stay visible as plain text. The filter also blocks terminal
+macros, multiplexer passthrough, Sixel graphics, and recognized desktop
+notification commands. For proprietary OSC 50 and OSC 1337 sequences,
+the filter allows font and cell-size queries and cursor shape changes.
+It suppresses operations such as opening URLs and changing terminal profiles.
+Standard styling, cursor movement, and alternate screens still work.
+
+OpenShell checks the local stdout and stderr handles independently of the
+sandbox TTY setting. Some wrappers present an ordinary pipe even when the
+consumer displays its output in a terminal. OpenShell passes redirected
+sandbox output through byte for byte. If terminal output from an SSH attachment
+fails to finish draining, OpenShell can append a warning to stderr, including
+when stderr is redirected. The remote exit status is preserved.
+
+Raw exports retain their original bytes. Replaying redirected output or raw
+exports directly in a terminal can execute controls supplied by the sandbox.
 
 | Flag              | Purpose                                                  |
 | ----------------- | -------------------------------------------------------- |

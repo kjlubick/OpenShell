@@ -25,11 +25,11 @@ use openshell_core::proto::{
     ListSandboxTemplatesRequest, ListSandboxTemplatesResponse, ListSandboxesRequest,
     ListSandboxesResponse, PlatformEvent, Provider, ProviderResponse, RevokeSshSessionRequest,
     RevokeSshSessionResponse, Sandbox, SandboxCondition, SandboxLogLine, SandboxPhase,
-    SandboxResponse, SandboxStatus, SandboxStreamEvent, SandboxTemplateResponse,
-    SandboxWorkloadTemplate, ServiceAuthorizationMode, ServiceBackendHttpVersion, ServiceEndpoint,
-    ServiceStatus, SettingValue, TcpForwardFrame, TcpForwardInit, TcpRelayTarget,
-    UpdateProviderRequest, WatchSandboxRequest, exec_sandbox_event, sandbox_stream_event,
-    tcp_forward_frame, tcp_forward_init,
+    SandboxResponse, SandboxStatus, SandboxStreamEvent, SandboxStreamWarning,
+    SandboxTemplateResponse, SandboxWorkloadTemplate, ServiceAuthorizationMode,
+    ServiceBackendHttpVersion, ServiceEndpoint, ServiceStatus, SettingValue, TcpForwardFrame,
+    TcpForwardInit, TcpRelayTarget, UpdateProviderRequest, WatchSandboxRequest, exec_sandbox_event,
+    sandbox_stream_event, tcp_forward_frame, tcp_forward_init,
 };
 use openshell_core::rpc_error::StatusExt as _;
 use openshell_server::test_support::grpc::open_shell_server::{OpenShell, OpenShellServer};
@@ -60,6 +60,8 @@ fn selected_workspace(
 }
 
 const PUBLISHED_HOST_KEY: &str = "SHA256:ZkAslGjFiUHdGf/WUL8rQvkib4PTvQatUV0OUQSncCA";
+const PROGRESS_CONTROLS: &str = "\x1b[0m\u{009b}0m\r\n\u{202e}雪";
+const ESCAPED_PROGRESS_CONTROLS: &str = r"\u{1b}[0m\u{9b}0m\r\n\u{202e}雪";
 
 #[derive(Clone, Default)]
 struct SandboxState {
@@ -110,6 +112,7 @@ struct SandboxState {
     vm_error_with_observed_exit: Arc<AtomicBool>,
     vm_slow_progress_before_ready: Arc<AtomicBool>,
     vm_log_churn_before_ready: Arc<AtomicBool>,
+    provisioning_output_fixture: Arc<AtomicBool>,
     ready_before_create_returns: Arc<AtomicBool>,
     terminal_before_relay: Arc<AtomicBool>,
     terminal_after_provisional_container_exit: Arc<AtomicBool>,
@@ -812,6 +815,10 @@ impl OpenShell for TestOpenShell {
             .vm_slow_progress_before_ready
             .load(Ordering::SeqCst);
         let vm_log_churn_before_ready = self.state.vm_log_churn_before_ready.load(Ordering::SeqCst);
+        let provisioning_output_fixture = self
+            .state
+            .provisioning_output_fixture
+            .load(Ordering::SeqCst);
         let ready_before_create_returns = self
             .state
             .ready_before_create_returns
@@ -911,6 +918,57 @@ impl OpenShell for TestOpenShell {
                     cursor: String::new(),
                 }))
                 .await;
+            if provisioning_output_fixture {
+                use openshell_core::progress::{
+                    PROGRESS_STEP_PULLING_IMAGE, PROGRESS_STEP_REQUESTING_SANDBOX,
+                    mark_progress_active, mark_progress_complete, mark_progress_detail,
+                };
+
+                let fallback = PlatformEvent {
+                    message: format!("Fallback detail {PROGRESS_CONTROLS}"),
+                    ..PlatformEvent::default()
+                };
+                let mut handled = PlatformEvent::default();
+                mark_progress_complete(
+                    &mut handled.metadata,
+                    PROGRESS_STEP_REQUESTING_SANDBOX,
+                    format!("Completed label {PROGRESS_CONTROLS}"),
+                );
+                mark_progress_active(&mut handled.metadata, PROGRESS_STEP_PULLING_IMAGE);
+                mark_progress_detail(
+                    &mut handled.metadata,
+                    format!("Handled detail {PROGRESS_CONTROLS}"),
+                );
+                for payload in [
+                    sandbox_stream_event::Payload::Event(fallback),
+                    sandbox_stream_event::Payload::Event(handled),
+                    sandbox_stream_event::Payload::Warning(SandboxStreamWarning {
+                        message: format!("Warning text {PROGRESS_CONTROLS}"),
+                        ..SandboxStreamWarning::default()
+                    }),
+                ] {
+                    if tx
+                        .send(Ok(SandboxStreamEvent {
+                            payload: Some(payload),
+                            cursor: String::new(),
+                        }))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    // Leave time for the spinner to draw each detail before
+                    // the next event can replace it.
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+                let _ = tx
+                    .send(Ok(SandboxStreamEvent {
+                        payload: Some(sandbox_stream_event::Payload::Sandbox(ready)),
+                        cursor: String::new(),
+                    }))
+                    .await;
+                return;
+            }
             if terminal_evicted {
                 let _ = tx
                     .send(Ok(SandboxStreamEvent {
@@ -4117,6 +4175,19 @@ async fn run_cli_sandbox_create_with_xdg_and_env(
     extra_args: &[&str],
     environment: &[(&str, &str)],
 ) -> std::process::Output {
+    cli_sandbox_create_command(server, xdg_dir, name, extra_args, environment)
+        .output()
+        .await
+        .unwrap()
+}
+
+fn cli_sandbox_create_command(
+    server: &TestServer,
+    xdg_dir: &TempDir,
+    name: &str,
+    extra_args: &[&str],
+    environment: &[(&str, &str)],
+) -> tokio::process::Command {
     let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_openshell"));
     for (key, _) in std::env::vars().filter(|(k, _)| k.starts_with("OPENSHELL_")) {
         cmd.env_remove(&key);
@@ -4137,10 +4208,8 @@ async fn run_cli_sandbox_create_with_xdg_and_env(
     .envs(environment.iter().copied())
     .env("XDG_CONFIG_HOME", xdg_dir.path())
     .env("HOME", xdg_dir.path())
-    .env("OPENSHELL_PROVISION_TIMEOUT", "5")
-    .output()
-    .await
-    .unwrap()
+    .env("OPENSHELL_PROVISION_TIMEOUT", "5");
+    cmd
 }
 
 /// Run `sandbox exec` through the CLI binary.
@@ -4328,6 +4397,111 @@ async fn run_cli_sandbox_create_with_env(
     let xdg_dir = helpers::tempdir().unwrap();
     prepare_cli_xdg(server, &xdg_dir, "openshell");
     run_cli_sandbox_create_with_xdg_and_env(server, &xdg_dir, name, extra_args, environment).await
+}
+
+#[tokio::test]
+async fn sandbox_create_escapes_provisioning_fields_in_each_output_mode() {
+    use std::process::Stdio;
+
+    let server = run_server().await;
+    server
+        .openshell
+        .state
+        .provisioning_output_fixture
+        .store(true, Ordering::SeqCst);
+    let check = |bytes: &[u8], label: &str, visible: bool| {
+        let text = String::from_utf8_lossy(bytes);
+        assert!(!text.contains(['\u{009b}', '\u{202e}']));
+        assert_eq!(
+            text.contains(&format!("{label} {ESCAPED_PROGRESS_CONTROLS}")),
+            visible,
+            "{label}: {}",
+            text.escape_debug(),
+        );
+    };
+
+    let plain =
+        run_cli_sandbox_create_with_env(&server, "plain", &["--detach"], &[("NO_COLOR", "1")])
+            .await;
+    assert!(plain.status.success(), "plain status {}", plain.status);
+    check(&plain.stdout, "Completed label", true);
+    check(&plain.stdout, "Handled detail", true);
+    check(&plain.stdout, "Fallback detail", false);
+    check(&plain.stderr, "Warning text", true);
+
+    let structured = run_cli_sandbox_create_with_env(
+        &server,
+        "structured",
+        &["--detach", "--output=json"],
+        &[("NO_COLOR", "1")],
+    )
+    .await;
+    assert!(
+        structured.status.success(),
+        "structured status {}",
+        structured.status
+    );
+    assert!(serde_json::from_slice::<serde_json::Value>(&structured.stdout).is_ok());
+    for label in [
+        "Completed label",
+        "Handled detail",
+        "Fallback detail",
+        "Warning text",
+    ] {
+        check(&structured.stdout, label, false);
+    }
+    check(&structured.stderr, "Warning text", true);
+    check(&structured.stderr, "Handled detail", false);
+
+    // Use a private PTY as a byte collector. It has no emulator attached.
+    let pty = nix::pty::openpty(
+        Some(&nix::pty::Winsize {
+            ws_row: 24,
+            ws_col: 140,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        }),
+        None,
+    )
+    .unwrap();
+    let slave = fs::File::from(pty.slave);
+    let xdg_dir = helpers::tempdir().unwrap();
+    prepare_cli_xdg(&server, &xdg_dir, "openshell");
+    let mut command = cli_sandbox_create_command(
+        &server,
+        &xdg_dir,
+        "interactive",
+        &["--detach"],
+        &[("NO_COLOR", "1"), ("TERM", "xterm-256color")],
+    );
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(slave.try_clone().unwrap()))
+        .stderr(Stdio::from(slave))
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    drop(command);
+    let mut master = tokio::fs::File::from_std(fs::File::from(pty.master));
+    let mut captured = Vec::new();
+    let (status, read) = tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::join!(child.wait(), master.read_to_end(&mut captured))
+    })
+    .await
+    .unwrap();
+    if let Err(error) = read {
+        assert_eq!(error.raw_os_error(), Some(nix::errno::Errno::EIO as i32));
+    }
+    let status = status.unwrap();
+    assert!(status.success(), "interactive status {status}");
+    for label in [
+        "Completed label",
+        "Handled detail",
+        "Fallback detail",
+        "Warning text",
+    ] {
+        check(&captured, label, true);
+    }
 }
 
 #[tokio::test]

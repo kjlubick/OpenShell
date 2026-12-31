@@ -4,6 +4,7 @@
 //! SSH connection and proxy utilities.
 
 mod diagnostic;
+mod probe;
 mod upload;
 
 use crate::color::Colorize;
@@ -23,7 +24,7 @@ use openshell_core::proto::{
     SshRelayTarget, TcpForwardFrame, TcpForwardInit, tcp_forward_init,
 };
 use openshell_core::ssh_handoff::{
-    PreparedProxy, RelayAuthorization, SshAdmissionError, SshCleanup, SshTarget,
+    PreparedProxy, RelayAuthorization, SshAdmissionError, SshCleanup, SshTarget, SshTerminalOutput,
     run_ssh_with_terminal_output,
 };
 use openshell_core::ssh_host_key::{
@@ -205,7 +206,7 @@ async fn wait_for_ssh(command: Command, request_pty: bool) -> Result<i32> {
     } else {
         None
     };
-    run_ssh_with_terminal_output(command, request_pty, async |child| {
+    let output = run_ssh_with_terminal_output(command, request_pty, async |child| {
         #[cfg(unix)]
         if let Some(signals) = signals.as_mut() {
             loop {
@@ -217,7 +218,9 @@ async fn wait_for_ssh(command: Command, request_pty: bool) -> Result<i32> {
         }
         Ok(process_exit_code(child.wait().await.into_diagnostic()?))
     })
-    .await
+    .await?;
+    output.report_incomplete().await;
+    Ok(output.exit)
 }
 
 fn main_attach_command(proxy: &PreparedProxy, main_terminal: bool) -> Command {
@@ -339,12 +342,12 @@ async fn run_main_attach_supervised(
     command: Command,
     request_pty: bool,
     cancellation: &mut ConnectCancellation,
-) -> Result<(i32, Duration)> {
+) -> Result<SshTerminalOutput<(i32, Duration)>> {
     #[cfg(not(unix))]
     let _ = cancellation;
 
     let started = Instant::now();
-    run_ssh_with_terminal_output(command, request_pty, async |child| {
+    let output = run_ssh_with_terminal_output(command, request_pty, async |child| {
         #[cfg(unix)]
         let code = tokio::select! {
             biased;
@@ -357,7 +360,9 @@ async fn run_main_attach_supervised(
         // terminal is still receiving already-buffered output.
         Ok((code, started.elapsed()))
     })
-    .await
+    .await?;
+    output.report_incomplete().await;
+    Ok(output)
 }
 
 async fn await_before_recovery_deadline<F, T>(
@@ -549,13 +554,18 @@ async fn sandbox_connect_supervised(
         };
 
         let command = main_attach_command(&proxy, main_terminal);
-        let ((exit_code, elapsed), revocation_wait) = proxy
+        let (output, revocation_wait) = proxy
             .run_with_admission(run_main_attach_supervised(
                 command,
                 main_terminal,
                 &mut cancellation,
             ))
             .await?;
+        let (exit_code, elapsed) = output.exit;
+        if output.writer_pending {
+            // A replacement would contend with the expired terminal write.
+            return Ok(exit_code);
+        }
         let recovery_active = recovery_deadline.is_some();
         if revocation_wait.is_none() && !recovery_active {
             return Ok(exit_code);
@@ -1184,7 +1194,8 @@ fn parse_upload_destination_kind(output: &str) -> Result<UploadDestinationKind> 
         "file" => Ok(UploadDestinationKind::File),
         "missing" => Ok(UploadDestinationKind::Missing),
         _ => Err(miette::miette!(
-            "unexpected upload destination probe output: {output:?}"
+            "unexpected upload destination probe output: '{}'",
+            escape_text(output)
         )),
     }
 }
@@ -1238,16 +1249,25 @@ async fn ssh_tar_upload(
         && local_upload_path_is_file_like(local_path)
         && file_upload_destination_needs_probe(path)
     {
-        let output = ssh_run_capture_stdout(session, &build_upload_destination_probe_cmd(path))
-            .await
-            .map_err(|error| {
-                if sync_error_is_retryable(&error) {
-                    error
-                } else {
-                    Report::new(upload::UploadError::Remote(error.to_string()))
-                }
-            })
-            .wrap_err_with(|| format!("failed to inspect upload destination '{path}'"))?;
+        let output = ssh_run_capture_stdout(
+            session,
+            &build_upload_destination_probe_cmd(path),
+            probe::Reply::FileType,
+        )
+        .await
+        .map_err(|error| {
+            if sync_error_is_retryable(&error) {
+                error
+            } else {
+                Report::new(upload::UploadError::Remote(error.to_string()))
+            }
+        })
+        .wrap_err_with(|| {
+            format!(
+                "failed to inspect upload destination '{}'",
+                escape_text(path)
+            )
+        })?;
         let kind = parse_upload_destination_kind(&output)
             .map_err(|error| Report::new(upload::UploadError::Protocol(error.to_string())))?;
         let (directory, basename) = resolve_file_upload_destination(path, tar_name, kind);
@@ -1437,7 +1457,7 @@ async fn resolve_sandbox_source_path(
     sandbox_path: &str,
 ) -> Result<String> {
     let resolve_cmd = resolve_probe_command(sandbox_path);
-    let output = ssh_run_capture_stdout(session, &resolve_cmd)
+    let output = ssh_run_capture_stdout(session, &resolve_cmd, probe::Reply::ResolvedPath)
         .await
         .wrap_err_with(|| {
             format!(
@@ -1806,46 +1826,36 @@ fn file_list_archive_prefix(local_path: &Path) -> Option<PathBuf> {
     }
 }
 
-/// Run a small command on the sandbox over SSH and capture its stdout.
-///
-/// Used by the download flow to probe whether the source path is a regular
-/// file or a directory before streaming the tar archive. Capture stderr too so
-/// probe diagnostics cannot go straight to the local terminal.
-async fn ssh_run_capture_stdout(session: &SshSessionConfig, command: &str) -> Result<String> {
+/// Run a filesystem probe over SSH and read its size-limited reply.
+async fn ssh_run_capture_stdout(
+    session: &SshSessionConfig,
+    command: &str,
+    response: probe::Reply,
+) -> Result<String> {
     let proxy = session.prepare().await?;
     let ssh = ssh_base_command(proxy.command());
-    proxy.run(run_ssh_probe(ssh, command)).await
+    proxy
+        .run(run_ssh_probe(
+            ssh,
+            command,
+            response,
+            &session.target.cleanup,
+        ))
+        .await
 }
 
-async fn run_ssh_probe(mut ssh: Command, command: &str) -> Result<String> {
+async fn run_ssh_probe(
+    mut ssh: Command,
+    command: &str,
+    response: probe::Reply,
+    cleanup: &SshCleanup,
+) -> Result<String> {
     ssh.arg("-T")
         .arg("-o")
         .arg("RequestTTY=no")
         .arg("sandbox")
-        .arg(command)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let output = TokioCommand::from(ssh)
-        .kill_on_drop(true)
-        .output()
-        .await
-        .into_diagnostic()?;
-    if !output.status.success() {
-        return Err(miette::miette!(
-            "ssh probe exited with status {}",
-            output.status
-        ));
-    }
-    decode_ssh_probe_stdout(output.stdout)
-}
-
-fn decode_ssh_probe_stdout(stdout: Vec<u8>) -> Result<String> {
-    let stdout = String::from_utf8(stdout)
-        .map_err(|error| miette::miette!("ssh probe returned non-UTF-8 output: {error}"))?;
-    let stdout = stdout.strip_suffix('\n').unwrap_or(&stdout);
-    let stdout = stdout.strip_suffix('\r').unwrap_or(stdout);
-    Ok(stdout.to_string())
+        .arg(command);
+    probe::capture(ssh, response, probe::PROBE_TIMEOUT, cleanup).await
 }
 
 fn validate_discovered_workspace_root(root: &str) -> Result<String> {
@@ -1866,7 +1876,7 @@ fn validate_discovered_workspace_root(root: &str) -> Result<String> {
 }
 
 async fn discover_workspace_root(session: &SshSessionConfig) -> Result<String> {
-    let root = ssh_run_capture_stdout(session, "pwd -P")
+    let root = ssh_run_capture_stdout(session, "pwd -P", probe::Reply::Path)
         .await
         .wrap_err("failed to discover remote workspace")?;
     validate_discovered_workspace_root(&root)
@@ -1888,7 +1898,7 @@ async fn probe_sandbox_source_kind(
         "if [ -d {path} ]; then printf dir; elif [ -e {path} ]; then printf file; else printf missing; fi",
         path = shell_escape(sandbox_path),
     );
-    let kind = ssh_run_capture_stdout(session, &probe_cmd).await?;
+    let kind = ssh_run_capture_stdout(session, &probe_cmd, probe::Reply::FileType).await?;
     match kind.as_str() {
         "dir" => Ok(SandboxSourceKind::Directory),
         "file" => Ok(SandboxSourceKind::File),
@@ -2063,6 +2073,13 @@ fn sync_error_is_retryable(error: &Report) -> bool {
     if let Some(error) = error.downcast_ref::<upload::UploadError>() {
         return error.is_retryable();
     }
+    if let Some(error) = error.downcast_ref::<probe::ProbeError>() {
+        return matches!(
+            error,
+            probe::ProbeError::Exited(status)
+                if status.code() == Some(SSH_TRANSPORT_FAILURE_EXIT_CODE)
+        );
+    }
     // These are about the host. Sending the archive again does not help, and
     // the paths in them may hold a word listed below.
     let about_the_host = [LINK_PHASE_BUSY, PLACE_FAILED, DESTINATION_APPEARED];
@@ -2089,7 +2106,6 @@ fn sync_error_is_retryable(error: &Report) -> bool {
         "unexpected eof",
         "unavailable",
         "upstream connect error",
-        "ssh probe exited with status exit status: 255",
         "ssh tar create exited",
         "ssh tar extract exited",
         "failed to extract tar archive from sandbox",
@@ -4637,11 +4653,18 @@ mod tests {
 
     #[test]
     fn sync_error_retry_filter_accepts_transient_ssh_probe_failures() {
-        let error = Err::<(), _>(miette::miette!(
-            "ssh probe exited with status exit status: 255"
-        ))
-        .wrap_err("failed to resolve sandbox source path '/sandbox/ha-sync/ha-sync-upload'")
-        .unwrap_err();
+        #[cfg(unix)]
+        let status = {
+            use std::os::unix::process::ExitStatusExt;
+            ExitStatus::from_raw(255 << 8)
+        };
+        #[cfg(windows)]
+        let status = {
+            use std::os::windows::process::ExitStatusExt;
+            ExitStatus::from_raw(255)
+        };
+        let error = Report::new(probe::ProbeError::Exited(status))
+            .wrap_err("failed to resolve sandbox source path '/sandbox/ha-sync/ha-sync-upload'");
         assert!(sync_error_is_retryable(&error));
     }
 
@@ -4807,18 +4830,25 @@ mod tests {
                 .build()
                 .unwrap();
             runtime.block_on(async {
+                let cleanup = SshCleanup::default();
                 let mut attempts = 0;
                 let error = retry_sandbox_upload(|| {
                     attempts += 1;
                     assert_eq!(attempts, 1, "cancelled upload started another attempt");
                     let marker = marker.clone();
                     let setup = phase == "setup";
+                    let cleanup = &cleanup;
                     async move {
                         if setup {
                             let proxy = pinned_proxy("known_hosts").0;
-                            return run_ssh_probe(ssh_base_command(&proxy), "unused")
-                                .await
-                                .map(|_| ());
+                            return run_ssh_probe(
+                                ssh_base_command(&proxy),
+                                "unused",
+                                probe::Reply::FileType,
+                                cleanup,
+                            )
+                            .await
+                            .map(|_| ());
                         }
                         let mut command = Command::new("sh");
                         command.args(["-c", "exit 255"]);
@@ -4848,6 +4878,7 @@ mod tests {
                     Some(upload::UploadError::Cancelled)
                 ));
                 assert_eq!(attempts, 1);
+                cleanup.drain().await;
                 if phase == "setup" {
                     let pid = fs::read_to_string(std::env::var_os(PID_ENV).unwrap())
                         .unwrap()
@@ -5566,6 +5597,17 @@ mod tests {
         assert_eq!(run("link"), format!("{cwd}{}/-f\n", root.display()));
         assert_eq!(run("-f"), format!("{cwd}{}/-f\n", root.display()));
         assert_eq!(run("missing"), cwd);
+
+        let filename = "雪 \r";
+        let expected = root.join(filename);
+        fs::write(&expected, "x").unwrap();
+        let reply = probe::Reply::ResolvedPath
+            .decode(run(filename).into_bytes())
+            .unwrap();
+        assert_eq!(
+            parse_resolved_sandbox_source_path(filename, &reply).unwrap(),
+            expected.to_str().unwrap()
+        );
     }
 
     #[test]
@@ -5680,16 +5722,14 @@ mod tests {
     }
 
     #[test]
-    fn ssh_probe_output_only_removes_the_protocol_line_ending() {
-        assert_eq!(
-            decode_ssh_probe_stdout(b"/workspace/project \n".to_vec()).unwrap(),
-            "/workspace/project "
-        );
-        assert_eq!(
-            decode_ssh_probe_stdout(b"/workspace/project\r\n".to_vec()).unwrap(),
-            "/workspace/project"
-        );
-        assert!(decode_ssh_probe_stdout(vec![0xff]).is_err());
+    fn ssh_probe_limits_do_not_retry_on_path_text() {
+        for cause in [
+            probe::ProbeError::OutputLimit { limit: 16 },
+            probe::ProbeError::TimedOut,
+        ] {
+            let error = Report::new(cause).wrap_err("failed to resolve '/workspace/connection'");
+            assert!(!sync_error_is_retryable(&error));
+        }
     }
 
     #[test]
@@ -9826,7 +9866,9 @@ mod tests {
                 String::from_utf8_lossy(&probe.stderr)
             );
             let kind = parse_upload_destination_kind(
-                &decode_ssh_probe_stdout(probe.stdout).expect("decode probe"),
+                &probe::Reply::FileType
+                    .decode(probe.stdout)
+                    .expect("decode probe"),
             )
             .expect("destination kind");
             let (directory, tar_name) = resolve_file_upload_destination(dest, basename, kind);

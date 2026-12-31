@@ -333,23 +333,37 @@ impl TerminalFilter {
 }
 
 fn blocked_osc_selector(selector: u16) -> bool {
-    // Window and icon titles, working directory, hyperlinks, clipboard, and Kitty notifications.
-    matches!(selector, 0 | 1 | 2 | 7 | 8 | 21 | 52 | 99)
+    // Window and icon titles, working directory, hyperlinks, clipboard
+    // (including kitty's multipart protocol), and kitty notifications.
+    matches!(selector, 0 | 1 | 2 | 7 | 8 | 21 | 52 | 99 | 5522)
 }
 
 fn allowed_osc_payload(selector: u16, sequence: &[u8]) -> bool {
     if !matches!(selector, 9 | 50 | 633 | 777 | 1337 | 9001) {
         return true;
     }
-    let field = sequence
-        .split(|&byte| byte == b';')
+    let payload = sequence
+        .splitn(2, |&byte| byte == b';')
         .nth(1)
         .unwrap_or_default();
-    let action = if matches!(selector, 50 | 1337) {
-        field.split(|&byte| byte == b'=').next().unwrap_or_default()
-    } else {
-        field
-    };
+    match selector {
+        // xterm assigns OSC 50 to font operations, while legacy iTerm2
+        // assigns it to proprietary operations. Forward only the font query.
+        50 => return payload == b"?",
+        // Validate the entire argument. Extra fields, controls, or padding
+        // in these proprietary sequences may change what the receiver executes.
+        1337 => {
+            return matches!(
+                payload,
+                b"CursorShape=0" | b"CursorShape=1" | b"CursorShape=2" | b"ReportCellSize"
+            );
+        }
+        _ => {}
+    }
+    let action = payload
+        .split(|&byte| byte == b';')
+        .next()
+        .unwrap_or_default();
     // A receiver can discard embedded control characters before comparing an action.
     if action
         .iter()
@@ -360,10 +374,6 @@ fn allowed_osc_payload(selector: u16, sequence: &[u8]) -> bool {
     match selector {
         // Only the progress form of OSC 9 is safe across Windows Terminal and iTerm2.
         9 => action == b"4",
-        50 | 1337 => !matches!(
-            action.trim_ascii(),
-            b"Copy" | b"CopyToClipboard" | b"EndCopy" | b"CurrentDir"
-        ),
         // VS Code decodes the property name before applying terminal metadata
         // such as Cwd. Preserve its prompt and command markers.
         633 => action != b"P",
@@ -462,6 +472,25 @@ mod tests {
         check(b"\x1b]", b"65588", b"\x07");
         check(b"\x9d", b"52", b"\x9c");
         check(b"\xc2\x9d", b"52", b"\xc2\x9c");
+    }
+
+    #[test]
+    fn kitty_clipboard_does_not_buffer_an_unterminated_payload() {
+        let mut terminal = TerminalOutput::new(true);
+        let mut captured = Vec::new();
+        terminal.write(&mut captured, b"\x1b]005522;").unwrap();
+        let capacity = terminal.0.as_ref().unwrap().pending.capacity();
+        let data = [b'a'; MAX_OSC_BYTES];
+        for _ in 0..64 {
+            terminal.write(&mut captured, &data).unwrap();
+        }
+        let pending = &terminal.0.as_ref().unwrap().pending;
+        assert!(pending.is_empty());
+        assert_eq!(pending.capacity(), capacity);
+        assert!(captured.is_empty());
+
+        terminal.write(&mut captured, b"\x1a\x1b[Hready").unwrap();
+        assert_eq!(captured, b"\x1b[Hready");
     }
 
     #[test]

@@ -3,12 +3,14 @@
 
 mod process;
 
-use super::{EXIT_DRAIN_TIMEOUT, TerminalStream, TerminalWriter, reap_failed_child, relay};
+use super::{
+    EXIT_DRAIN_TIMEOUT, SshTerminalOutput, TerminalStream, TerminalWriter, reap_failed_child, relay,
+};
 use crate::ssh_handoff::windows::private_pipe;
 use miette::{IntoDiagnostic, Result, WrapErr};
 use std::fs::{File, OpenOptions};
 use std::io::{self, IsTerminal};
-use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle};
+use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, OwnedHandle};
 use std::process::{Command, ExitStatus};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -89,7 +91,7 @@ pub(super) async fn run<T>(
     command: Command,
     stdout: BorrowedHandle<'_>,
     wait_for_exit: impl AsyncFnOnce(&mut SshChild) -> Result<T>,
-) -> Result<T> {
+) -> Result<SshTerminalOutput<T>> {
     let stdin = io::stdin();
     let stderr = io::stderr();
     let input_terminal = console_mode(stdin.as_handle());
@@ -146,6 +148,14 @@ pub(super) async fn run<T>(
     let stderr_exit = child_exit.clone();
     let result = tokio::try_join!(
         async {
+            let status = wait_for_exit(&mut child).await;
+            if status.is_err() {
+                reap_failed_child(&mut child).await;
+            }
+            exited.send_replace(Some(Instant::now() + EXIT_DRAIN_TIMEOUT));
+            Ok(status)
+        },
+        async {
             relay(
                 stderr_relay,
                 async |bytes| writer.write(TerminalStream::Stderr, bytes).await,
@@ -154,14 +164,6 @@ pub(super) async fn run<T>(
             .await
             .into_diagnostic()
             .wrap_err("failed to render SSH stderr")
-        },
-        async {
-            let status = wait_for_exit(&mut child).await;
-            if status.is_err() {
-                reap_failed_child(&mut child).await;
-            }
-            exited.send_replace(Some(Instant::now() + EXIT_DRAIN_TIMEOUT));
-            Ok(status)
         },
         async {
             relay(
@@ -189,8 +191,14 @@ pub(super) async fn run<T>(
             Ok(())
         },
     );
+    let writer_pending = writer.worker.finish_cancellation().await;
     match result {
-        Ok(((), status, (), (), ())) => status,
+        Ok((status, stderr, stdout, (), ())) => status.map(|exit| SshTerminalOutput {
+            exit,
+            stdout,
+            stderr,
+            writer_pending,
+        }),
         Err(error) => {
             reap_failed_child(&mut child).await;
             Err(error)
@@ -467,34 +475,45 @@ impl Drop for InputMode<'_> {
     }
 }
 
-pub(super) struct VtOutputMode<'a> {
-    console: BorrowedHandle<'a>,
+pub(super) struct VtOutputMode {
+    console: OwnedHandle,
     enabled: u32,
 }
 
-impl<'a> VtOutputMode<'a> {
+impl VtOutputMode {
     #[allow(unsafe_code)]
-    pub(super) fn enable(console: BorrowedHandle<'a>) -> Option<Self> {
-        let mode = console_mode(console)?;
-        let enabled = (ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING) & !mode;
-        if enabled == 0 {
-            return None;
+    pub(super) fn new(console: OwnedHandle, original_mode: Option<u32>) -> Self {
+        let mut guard = Self {
+            console,
+            enabled: 0,
+        };
+        if let Some(mode) = original_mode {
+            let enabled = (ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING) & !mode;
+            // SAFETY: GetConsoleMode confirmed the owned handle is a console.
+            if enabled != 0 {
+                if unsafe { SetConsoleMode(guard.console.as_raw_handle(), mode | enabled) } == 0 {
+                    let error = io::Error::last_os_error();
+                    tracing::debug!(%error, "could not enable VT output for the SSH relay");
+                } else {
+                    guard.enabled = enabled;
+                }
+            }
         }
-        // SAFETY: GetConsoleMode confirmed the borrowed handle is a console.
-        if unsafe { SetConsoleMode(console.as_raw_handle(), mode | enabled) } == 0 {
-            let error = io::Error::last_os_error();
-            tracing::debug!(%error, "could not enable VT output for the SSH relay");
-            return None;
-        }
-        Some(Self { console, enabled })
+        guard
+    }
+
+    pub(super) fn as_handle(&self) -> BorrowedHandle<'_> {
+        self.console.as_handle()
     }
 }
 
-impl Drop for VtOutputMode<'_> {
+impl Drop for VtOutputMode {
     #[allow(unsafe_code)]
     fn drop(&mut self) {
-        if let Some(mode) = console_mode(self.console) {
-            // SAFETY: the borrowed console stays live and mode is writable.
+        if self.enabled != 0
+            && let Some(mode) = console_mode(self.console.as_handle())
+        {
+            // SAFETY: the owned console stays live and mode is writable.
             if unsafe { SetConsoleMode(self.console.as_raw_handle(), mode & !self.enabled) } == 0 {
                 let error = io::Error::last_os_error();
                 tracing::debug!(%error, "could not restore the SSH relay console mode");
@@ -524,16 +543,17 @@ mod tests {
                 .enable_all()
                 .build()
                 .unwrap();
-            let status = runtime
+            let output = runtime
                 .block_on(super::super::run_ssh_with_terminal_output(
                     probe("console"),
                     true,
                     async |child| Ok(child.wait().await.into_diagnostic()?),
                 ))
                 .unwrap();
+            assert_eq!(output.notice(), None);
             assert_eq!(console_mode(stdin.as_handle()), Some(original_mode));
             println!("input-mode-restored");
-            std::process::exit(status.code().unwrap());
+            std::process::exit(output.exit.code().unwrap());
         }
         let stdout = io::stdout();
         let size = window_size(stdout.as_handle()).unwrap();

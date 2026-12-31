@@ -81,15 +81,26 @@ fn stderr(data: impl Into<Vec<u8>>) -> proto::ExecSandboxEvent {
 }
 
 const CLIPBOARD_PAYLOAD: &[u8] = b"b3BlbnNoZWxsLXRlc3Q=";
-const STDOUT_FRAMES: [&[u8]; 4] = [
+const KITTY_WRITE_FRAMES: [&[u8]; 3] = [
+    b"\x1b]5522;type=write\x07",
+    b"\x1b]5522;type=wdata:mime=dGV4dC9wbGFpbg==;bWFya2Vy\x1b\\",
+    b"\x1b]5522;type=wdata\x07",
+];
+const STDOUT_FRAMES: [&[u8]; 7] = [
     b"stdout:\x1b[?1049h\x1b[31m",
     b"\x1b]52;",
     b"c;b3BlbnNoZWxsLXRlc3Q=\x07",
+    KITTY_WRITE_FRAMES[0],
+    KITTY_WRITE_FRAMES[1],
+    KITTY_WRITE_FRAMES[2],
     "雪\x1b[0m\x1b[?1049l\x1b]8;;https://example.invalid\x1b\\link\x1b]8;;\x1b\\".as_bytes(),
 ];
-const STDERR_FRAMES: [&[u8]; 3] = [
+const STDERR_FRAMES: [&[u8]; 6] = [
     b"\x1b]52;c;b3BlbnNoZWxsLXRlc3Q=\x1b",
     b"\\",
+    KITTY_WRITE_FRAMES[0],
+    KITTY_WRITE_FRAMES[1],
+    KITTY_WRITE_FRAMES[2],
     "stderr:\x1b[2J\x1b[H☃".as_bytes(),
 ];
 const STDOUT_VISIBLE: &[u8] = "stdout:\x1b[?1049h\x1b[31m雪\x1b[0m\x1b[?1049llink".as_bytes();
@@ -103,9 +114,11 @@ fn terminal_output_events() -> impl Iterator<Item = Result<proto::ExecSandboxEve
         stdout_prefix,
         stdout_osc_start,
         stdout_osc_end,
+        ..,
         stdout_suffix,
     ] = STDOUT_FRAMES;
-    let [stderr_osc_start, stderr_osc_end, stderr_text] = STDERR_FRAMES;
+    let [stderr_osc_start, stderr_osc_end, .., stderr_text] = STDERR_FRAMES;
+    let [kitty_start, kitty_data, kitty_end] = KITTY_WRITE_FRAMES;
     // Start stderr's OSC while stdout is still holding its own selector.
     [
         stdout(stdout_prefix),
@@ -113,6 +126,12 @@ fn terminal_output_events() -> impl Iterator<Item = Result<proto::ExecSandboxEve
         stderr(stderr_osc_start),
         stderr(stderr_osc_end),
         stdout(stdout_osc_end),
+        stdout(kitty_start),
+        stdout(kitty_data),
+        stdout(kitty_end),
+        stderr(kitty_start),
+        stderr(kitty_data),
+        stderr(kitty_end),
         stdout(stdout_suffix),
         stderr(stderr_text),
     ]
@@ -574,6 +593,11 @@ async fn check_terminal_output(
         !would_set_clipboard(&recording),
         "{name}: simulated clipboard write"
     );
+    let kitty_write = KITTY_WRITE_FRAMES.concat();
+    assert!(
+        !contains_bytes(&recording, &kitty_write),
+        "{name}: simulated multipart clipboard write"
+    );
 
     let mut expected_recording = Vec::new();
     for (on_terminal, visible, original, redirected) in [
@@ -593,6 +617,7 @@ async fn check_terminal_output(
         // Feed each original fixture through the same recording model, so a
         // malformed fixture cannot make omission of the filter pass.
         assert!(would_set_clipboard(&original));
+        assert!(contains_bytes(&original, &kitty_write));
         if on_terminal {
             expected_recording.extend_from_slice(visible);
             assert!(redirected.is_empty(), "{name}: duplicate redirected bytes");
@@ -796,7 +821,7 @@ async fn default_large_finite_input_checks_trailer_error_after_exit() {
     std::fs::write(&input_path, vec![b'x'; input_size]).unwrap();
     let child = gateway
         .command()
-        .stdin(Stdio::from(std::fs::File::open(input_path).unwrap()))
+        .stdin(Stdio::from(File::open(input_path).unwrap()))
         .spawn()
         .unwrap();
     let output = finish(child).await;
@@ -854,7 +879,7 @@ async fn run_large_pipe_exec(gateway: &TestGateway) -> Output {
     std::fs::write(&input_path, vec![b'x'; 1024 * 1024]).unwrap();
     let child = gateway
         .command()
-        .stdin(Stdio::from(std::fs::File::open(input_path).unwrap()))
+        .stdin(Stdio::from(File::open(input_path).unwrap()))
         .spawn()
         .unwrap();
     finish(child).await

@@ -174,7 +174,10 @@ mod tests {
         drop(guards);
         let output = String::from_utf8(output.lock().unwrap().clone()).unwrap();
         let shorthand = output.lines().find(|line| line.contains(" OCSF ")).unwrap();
-        assert!(shorthand.contains(r"console proof \u{1b}]52;c;YQ==\u{7}\u{202e}"));
+        assert!(
+            shorthand.contains(r"console proof \u{1b}]52;c;YQ==\u{7}\u{9d}52;c;YQ==\u{9c}\u{202e}"),
+            "{shorthand:?}"
+        );
         assert!(!output.contains(['\x1b', '\x07', '\u{009d}', '\u{009c}', '\u{202e}']));
         let (_, json) = output
             .lines()

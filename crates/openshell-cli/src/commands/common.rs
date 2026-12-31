@@ -379,7 +379,7 @@ impl ProvisioningDisplay {
 
     /// Set detail text shown alongside the active step (e.g. image name).
     pub fn set_active_detail(&mut self, detail: &str) {
-        self.active_detail = detail.to_string();
+        self.active_detail = escape_text(detail).into_owned();
         self.update_spinner();
     }
 
@@ -480,10 +480,10 @@ pub fn handle_platform_progress_event(
     }
 
     if let Some(detail) = active_detail {
-        let detail = escape_text(detail);
         if let Some(d) = display {
-            d.set_active_detail(&detail);
+            d.set_active_detail(detail);
         } else {
+            let detail = escape_text(detail);
             let ts = format_timestamp(provision_start.elapsed());
             if let Some(step) = active_step {
                 println!(
