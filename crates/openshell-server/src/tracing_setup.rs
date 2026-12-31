@@ -7,6 +7,7 @@
 //! `OpenShell` product telemetry collected for maintainers is handled by
 //! [`crate::telemetry`].
 
+use openshell_core::terminal::escape_text;
 use openshell_ocsf::OcsfJsonlLayer;
 use opentelemetry_sdk::trace::SdkTracerProvider;
 use tracing_subscriber::EnvFilter;
@@ -36,6 +37,24 @@ fn filter_from(directives: &str) -> EnvFilter {
 
 struct GatewayEventFormat;
 
+#[derive(Default)]
+struct ConsoleFields(tracing_subscriber::fmt::format::DefaultFields);
+
+impl<'writer> tracing_subscriber::fmt::FormatFields<'writer> for ConsoleFields {
+    fn format_fields<R: tracing_subscriber::field::RecordFields>(
+        &self,
+        mut writer: tracing_subscriber::fmt::format::Writer<'writer>,
+        fields: R,
+    ) -> std::fmt::Result {
+        let mut text = String::new();
+        self.0.format_fields(
+            tracing_subscriber::fmt::format::Writer::new(&mut text),
+            fields,
+        )?;
+        writer.write_str(&escape_text(&text))
+    }
+}
+
 impl<S, N> tracing_subscriber::fmt::FormatEvent<S, N> for GatewayEventFormat
 where
     S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
@@ -54,7 +73,7 @@ where
                 writer,
                 "{:.3} OCSF {}",
                 jiff::Timestamp::now(),
-                ocsf.format_shorthand()
+                escape_text(&ocsf.format_shorthand())
             );
         }
         tracing_subscriber::fmt::format().format_event(context, writer, event)
@@ -107,6 +126,7 @@ pub fn install(
         .with_filter(ocsf_only());
     let console = tracing_subscriber::fmt::layer()
         .event_format(GatewayEventFormat)
+        .fmt_fields(ConsoleFields::default())
         .with_ansi(openshell_core::color::stdout_ansi())
         .with_filter(filter_from(filter_directives));
     let routed_logs = record_forwarder
@@ -371,18 +391,19 @@ mod gateway_format_tests {
         let subscriber = tracing_subscriber::registry().with(
             tracing_subscriber::fmt::layer()
                 .event_format(GatewayEventFormat)
+                .fmt_fields(ConsoleFields::default())
                 .with_ansi(false)
                 .with_writer(std::sync::Arc::new(file))
                 .with_filter(filter_from("info")),
         );
         let event =
             openshell_ocsf::ConfigStateChangeBuilder::new(&crate::gateway_ocsf::context("", ""))
-                .message("TLS certificate config reloaded successfully")
+                .message("structured message \x1b]52;c;YQ==\x07")
                 .build();
-        let expected = event.format_shorthand();
+        let expected = escape_text(&event.format_shorthand()).into_owned();
         tracing::subscriber::with_default(subscriber, || {
             openshell_ocsf::ocsf_emit!(event);
-            tracing::info!(answer = 42, "ordinary diagnostic");
+            tracing::info!(answer = 42, control = %"\u{202e}", "ordinary\ndiagnostic");
         });
         let mut reader = reader;
         reader.rewind().unwrap();
@@ -392,10 +413,12 @@ mod gateway_format_tests {
         timestamp.parse::<jiff::Timestamp>().unwrap();
         assert_eq!(timestamp.len(), 24);
         assert!(timestamp.ends_with('Z'));
-        assert!(output.contains(&expected), "missing OCSF details: {output}");
+        assert!(output.contains(&expected));
         assert!(!output.contains("ocsf_event"));
-        assert!(output.contains("ordinary diagnostic"));
+        assert!(output.contains(r"ordinary\ndiagnostic"));
+        assert!(output.contains(r"control=\u{202e}"));
         assert!(output.contains("answer=42"));
+        assert!(!output.contains(['\x1b', '\x07', '\u{202e}']));
         assert_eq!(output.lines().count(), 2);
     }
 }

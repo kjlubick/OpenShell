@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+use openshell_core::terminal::escape_text;
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
@@ -20,7 +21,10 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     let filter_label = app.log_source_filter.label();
 
     let block = Block::default()
-        .title(Span::styled(format!(" Logs: {name} "), t.heading))
+        .title(Span::styled(
+            format!(" Logs: {} ", escape_text(name)),
+            t.heading,
+        ))
         .borders(Borders::ALL)
         .border_style(t.border_focused)
         .padding(Padding::horizontal(1));
@@ -153,38 +157,37 @@ pub fn draw_detail_popup(
         ]),
         Line::from(vec![
             Span::styled("Source:  ", t.muted),
-            Span::styled(log.source.as_str(), t.text),
+            Span::styled(escape_text(&log.source), t.text),
         ]),
         Line::from(vec![
             Span::styled("Level:   ", t.muted),
-            Span::styled(log.level.as_str(), level_style(&log.level, t)),
+            Span::styled(escape_text(&log.level), level_style(&log.level, t)),
         ]),
     ];
 
     if !log.target.is_empty() {
         lines.push(Line::from(vec![
             Span::styled("Target:  ", t.muted),
-            Span::styled(log.target.as_str(), t.muted),
+            Span::styled(escape_text(&log.target), t.muted),
         ]));
     }
 
     lines.push(Line::from(vec![
         Span::styled("Message: ", t.muted),
-        Span::styled(log.message.as_str(), t.text),
+        Span::styled(escape_text(&log.message), t.text),
     ]));
 
     if !log.fields.is_empty() {
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled("Fields:", t.muted)));
 
-        let ordered = ordered_fields(log);
-        for (k, v) in &ordered {
+        for (k, v) in ordered_fields(log) {
             if v.is_empty() {
                 continue;
             }
             lines.push(Line::from(vec![
-                Span::styled(format!("  {k}: "), t.muted),
-                Span::styled((*v).to_string(), t.text),
+                Span::styled(format!("  {}: ", escape_text(k)), t.muted),
+                Span::styled(escape_text(v), t.text),
             ]));
         }
     }
@@ -220,25 +223,27 @@ fn render_log_line<'a>(log: &'a LogLine, max_width: usize, t: &'a crate::theme::
     let mut spans = vec![
         Span::styled(ts, t.muted),
         Span::raw(" "),
-        Span::styled(format!("{:<7}", log.source), source_style),
+        Span::styled(format!("{:<7}", escape_text(&log.source)), source_style),
         Span::raw(" "),
-        Span::styled(format!("{:<5}", log.level), level_style(&log.level, t)),
+        Span::styled(
+            format!("{:<5}", escape_text(&log.level)),
+            level_style(&log.level, t),
+        ),
         Span::raw(" "),
     ];
 
     // Message.
-    spans.push(Span::styled(log.message.as_str(), t.text));
+    spans.push(Span::styled(escape_text(&log.message), t.text));
 
     // Structured fields — ordered, non-empty only.
     if !log.fields.is_empty() {
-        let ordered = ordered_fields(log);
-        for (k, v) in &ordered {
+        for (k, v) in ordered_fields(log) {
             if v.is_empty() {
                 continue;
             }
             spans.push(Span::raw(" "));
-            spans.push(Span::styled(format!("{k}="), t.muted));
-            spans.push(Span::styled((*v).to_string(), t.text));
+            spans.push(Span::styled(format!("{}=", escape_text(k)), t.muted));
+            spans.push(Span::styled(escape_text(v), t.text));
         }
     }
 
@@ -404,16 +409,21 @@ pub fn format_short_time(epoch_ms: i64) -> String {
 /// truncation: `HH:MM:SS {source:<7} {level:<5} {message} [key=value ...]`
 pub fn format_log_line_plain(log: &LogLine) -> String {
     let ts = format_short_time(log.timestamp_ms);
-    let mut s = format!("{ts} {:<7} {:<5} {}", log.source, log.level, log.message);
+    let mut s = format!(
+        "{ts} {:<7} {:<5} {}",
+        escape_text(&log.source),
+        escape_text(&log.level),
+        escape_text(&log.message)
+    );
 
     if !log.fields.is_empty() {
         let ordered = ordered_fields(log);
         for (k, v) in &ordered {
             if !v.is_empty() {
                 s.push(' ');
-                s.push_str(k);
+                s.push_str(&escape_text(k));
                 s.push('=');
-                s.push_str(v);
+                s.push_str(&escape_text(v));
             }
         }
     }
@@ -446,6 +456,29 @@ mod tests {
         let result = format_log_line_plain(&log);
         assert!(result.starts_with("22:13:20 sandbox INFO  hello world"));
         assert!(!result.contains('='));
+    }
+
+    #[test]
+    fn visible_line_and_copy_escape_the_same_fields() {
+        let mut log = make_log(
+            "message\n\x1b]52;c;YQ==\x07",
+            vec![("key\u{202e}", "value\u{009d}")],
+        );
+        log.source.push('\u{2028}');
+        log.level.push('\x7f');
+
+        let theme = crate::theme::Theme::dark();
+        let line = render_log_line(&log, 0, &theme);
+        let visible: String = line
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect();
+        let copied = format_log_line_plain(&log);
+        assert!(!copied.chars().any(char::is_control));
+        assert!(copied.contains(r"message\n\u{1b}]52;c;YQ==\u{7}"));
+        assert!(copied.contains(r"key\u{202e}=value\u{9d}"));
+        assert_eq!(visible, copied);
     }
 
     #[test]

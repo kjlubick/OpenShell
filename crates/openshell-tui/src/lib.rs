@@ -25,7 +25,10 @@ use openshell_core::auth::EdgeAuthInterceptor;
 use openshell_core::metadata::{ObjectId, ObjectLabels, ObjectName, ObjectWorkspace};
 use openshell_core::proto::open_shell_client::OpenShellClient;
 use openshell_core::proto::{SandboxPhase, SandboxRestartPolicy};
-use openshell_core::ssh_handoff::{SshCleanup, SshTarget};
+use openshell_core::ssh_handoff::{
+    SshCleanup, SshTarget, SshTerminalOutput, report_pending_ssh_terminal_write,
+    run_ssh_with_terminal_output,
+};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use tokio::sync::mpsc;
@@ -154,6 +157,7 @@ pub async fn run_with_gateway_insecure(
 
     let ssh_cleanup = SshCleanup::default();
     let mut create_tasks = tokio::task::JoinSet::new();
+    let mut terminal_suspended = false;
     while app.running {
         terminal
             .draw(|frame| ui::draw(frame, &mut app))
@@ -226,8 +230,13 @@ pub async fn run_with_gateway_insecure(
                 }
                 if app.pending_shell_connect {
                     app.pending_shell_connect = false;
-                    handle_shell_connect(&mut app, &mut terminal, &mut events, &ssh_cleanup)
-                        .await?;
+                    if handle_shell_connect(&mut app, &mut terminal, &mut events, &ssh_cleanup)
+                        .await?
+                        == SshTuiScreen::Suspended
+                    {
+                        terminal_suspended = true;
+                        break;
+                    }
                 }
                 // --- Draft actions ---
                 if app.pending_draft_approve {
@@ -464,14 +473,19 @@ pub async fn run_with_gateway_insecure(
 
                                 // If a command was specified, suspend TUI and exec it.
                                 if !command.is_empty() {
-                                    run_sandbox_ssh(
+                                    if run_sandbox_ssh(
                                         &mut app,
                                         &mut terminal,
                                         &mut events,
                                         &target,
                                         &command,
                                     )
-                                    .await?;
+                                    .await?
+                                        == SshTuiScreen::Suspended
+                                    {
+                                        terminal_suspended = true;
+                                        break;
+                                    }
                                 }
                                 app.cancel_list_refresh();
                                 spawn_list_refresh(&mut app, events.sender());
@@ -532,14 +546,16 @@ pub async fn run_with_gateway_insecure(
     create_tasks.shutdown().await;
     ssh_cleanup.drain().await;
 
-    disable_raw_mode().into_diagnostic()?;
-    execute!(
-        terminal.backend_mut(),
-        LeaveAlternateScreen,
-        DisableMouseCapture
-    )
-    .into_diagnostic()?;
-    terminal.show_cursor().into_diagnostic()?;
+    if !terminal_suspended {
+        disable_raw_mode().into_diagnostic()?;
+        execute!(
+            terminal.backend_mut(),
+            LeaveAlternateScreen,
+            DisableMouseCapture
+        )
+        .into_diagnostic()?;
+        terminal.show_cursor().into_diagnostic()?;
+    }
 
     Ok(())
 }
@@ -978,23 +994,28 @@ async fn fetch_sandbox_detail(app: &mut App) {
 // Shell connect (suspend TUI, launch SSH, resume)
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SshTuiScreen {
+    Resumed,
+    Suspended,
+}
+
 /// Suspend the TUI, launch an interactive SSH shell to the sandbox, resume on exit.
 ///
-/// This replicates the `openshell sandbox connect` flow but uses `Command::status()`
-/// instead of `exec()` so the TUI process survives.
+/// Run OpenSSH as a child so the TUI process can resume after the session.
 async fn handle_shell_connect(
     app: &mut App,
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     events: &mut EventHandler,
     cleanup: &SshCleanup,
-) -> Result<()> {
+) -> Result<SshTuiScreen> {
     let sandbox_name = match app.selected_sandbox_name() {
         Some(n) => n.to_string(),
-        None => return Ok(()),
+        None => return Ok(SshTuiScreen::Resumed),
     };
 
     let Some(id) = app.sandbox_ids.get(app.sandbox_selected) else {
-        return Ok(());
+        return Ok(SshTuiScreen::Resumed);
     };
     let mut target = SshTarget::new(
         &app.endpoint,
@@ -1014,13 +1035,13 @@ async fn run_sandbox_ssh(
     events: &mut EventHandler,
     target: &SshTarget,
     args: &[String],
-) -> Result<()> {
+) -> Result<SshTuiScreen> {
     if target.gateway_name != app.gateway_name
         || target.endpoint != app.endpoint
         || target.gateway_insecure != app.gateway_insecure
     {
         app.status_text = "Gateway changed before SSH startup".into();
-        return Ok(());
+        return Ok(SshTuiScreen::Resumed);
     }
     let proxy = match tokio::time::timeout(
         Duration::from_secs(5),
@@ -1031,11 +1052,11 @@ async fn run_sandbox_ssh(
         Ok(Ok(proxy)) => proxy,
         Ok(Err(error)) => {
             app.status_text = format!("SSH session failed: {}", first_line(&error));
-            return Ok(());
+            return Ok(SshTuiScreen::Resumed);
         }
         Err(_) => {
             app.status_text = "SSH session request timed out".into();
-            return Ok(());
+            return Ok(SshTuiScreen::Resumed);
         }
     };
     let mut command = std::process::Command::new("ssh");
@@ -1067,23 +1088,36 @@ async fn run_sandbox_ssh(
                 DisableMouseCapture
             )
             .into_diagnostic()?;
+            terminal.show_cursor().into_diagnostic()?;
             disable_raw_mode().into_diagnostic()?;
 
             if let Some(warning) = &unverified_warning {
                 eprintln!("{warning}");
             }
-            tokio::process::Command::from(command)
-                .kill_on_drop(true)
-                .status()
-                .await
-                .into_diagnostic()
+            run_ssh_with_terminal_output(command, true, async |child| {
+                child.wait().await.into_diagnostic()
+            })
+            .await
         })
         .await;
     app.status_text = match result {
-        Ok(status) if !status.success() => format!("ssh exited with status {status}"),
-        Ok(_) if args.is_empty() => format!("Disconnected from {}", target.name),
-        Ok(_) => format!("Command finished on {}", target.name),
-        Err(error) => format!("failed to launch ssh: {error}"),
+        Ok(output) => {
+            let (screen, status) = ssh_session_status(&output, &target.name, args.is_empty());
+            if screen == SshTuiScreen::Suspended {
+                // The handoff already left the alternate screen and restored
+                // input. Do not draw or write teardown controls into a console
+                // still owned by an expired, uncancellable OS write.
+                output.report_incomplete().await;
+                return Ok(screen);
+            }
+            status
+        }
+        Err(error) => {
+            if report_pending_ssh_terminal_write().await {
+                return Ok(SshTuiScreen::Suspended);
+            }
+            format!("failed to launch ssh: {error}")
+        }
     };
     // `ssh` takes the terminal right after the warning above, so repeat it,
     // first because the status line is cut at the terminal width.
@@ -1107,7 +1141,87 @@ async fn run_sandbox_ssh(
     events.resume();
     spawn_list_refresh(app, events.sender());
 
-    Ok(())
+    Ok(SshTuiScreen::Resumed)
+}
+
+fn ssh_session_status(
+    output: &SshTerminalOutput<std::process::ExitStatus>,
+    sandbox: &str,
+    shell: bool,
+) -> (SshTuiScreen, String) {
+    let status = output.exit;
+    let mut text = if !status.success() {
+        format!("ssh exited with status {status}")
+    } else if shell {
+        format!("Disconnected from {sandbox}")
+    } else {
+        format!("Command finished on {sandbox}")
+    };
+    if output.notice().is_some() {
+        text.insert_str(0, "SSH output may be incomplete. ");
+    }
+    let screen = if output.writer_pending {
+        SshTuiScreen::Suspended
+    } else {
+        SshTuiScreen::Resumed
+    };
+    (screen, text)
+}
+
+#[cfg(test)]
+mod ssh_screen_tests {
+    use super::*;
+    use openshell_core::ssh_handoff::SshStreamDelivery;
+    use ratatui::backend::TestBackend;
+    use std::process::ExitStatus;
+
+    #[tokio::test]
+    async fn incomplete_output_is_drawn_when_the_screen_can_resume() {
+        #[cfg(unix)]
+        use std::os::unix::process::ExitStatusExt;
+        #[cfg(windows)]
+        use std::os::windows::process::ExitStatusExt;
+
+        #[cfg(unix)]
+        let exit = ExitStatus::from_raw(7 << 8);
+        #[cfg(windows)]
+        let exit = ExitStatus::from_raw(7);
+        let mut output = SshTerminalOutput {
+            exit,
+            stdout: SshStreamDelivery::DrainIdle,
+            stderr: SshStreamDelivery::Complete,
+            writer_pending: false,
+        };
+        let (screen, text) = ssh_session_status(&output, "sandbox", true);
+        assert_eq!(screen, SshTuiScreen::Resumed);
+        let channel = Endpoint::from_static("http://127.0.0.1:1").connect_lazy();
+        let client = OpenShellClient::with_interceptor(channel, EdgeAuthInterceptor::noop());
+        let mut app = App::new(
+            client,
+            "test".to_string(),
+            "http://127.0.0.1:1".to_string(),
+            "default".to_string(),
+            theme::Theme::dark(),
+        );
+        app.screen = Screen::Dashboard;
+        app.status_text = text;
+        let mut terminal = Terminal::new(TestBackend::new(180, 24)).unwrap();
+        terminal.draw(|frame| ui::draw(frame, &mut app)).unwrap();
+        let displayed: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(ratatui::buffer::Cell::symbol)
+            .collect();
+        assert!(displayed.contains("SSH output may be incomplete"));
+        assert!(displayed.contains(&format!("ssh exited with status {exit}")));
+
+        output.stdout = SshStreamDelivery::WriteDeadline;
+        output.writer_pending = true;
+        let (screen, _) = ssh_session_status(&output, "sandbox", true);
+        assert_eq!(screen, SshTuiScreen::Suspended);
+    }
 }
 
 // SSH utility functions are shared via openshell_core::forward.

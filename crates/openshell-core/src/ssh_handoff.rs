@@ -4,10 +4,15 @@
 //! Hand the proxy the selected gateway and SSH route over private IPC. The
 //! issuer retains any legacy session grant until admission or cancellation.
 
+mod terminal_output;
 #[cfg(unix)]
 mod unix;
 #[cfg(windows)]
 mod windows;
+pub use terminal_output::{
+    SshChild, SshStreamDelivery, SshTerminalOutput, report_pending_ssh_terminal_write,
+    run_ssh_with_terminal_output,
+};
 #[cfg(unix)]
 use unix as ipc;
 #[cfg(windows)]

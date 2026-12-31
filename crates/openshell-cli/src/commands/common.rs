@@ -17,6 +17,7 @@ use openshell_core::proto::{
     PlatformEvent, SandboxPhase, SandboxPolicy, SettingValue, setting_value,
 };
 use openshell_core::settings::{self, SettingValueKind};
+use openshell_core::terminal::escape_text;
 use std::collections::HashMap;
 use std::io::IsTerminal;
 use std::process::Command;
@@ -378,7 +379,7 @@ impl ProvisioningDisplay {
 
     /// Set detail text shown alongside the active step (e.g. image name).
     pub fn set_active_detail(&mut self, detail: &str) {
-        self.active_detail = detail.to_string();
+        self.active_detail = escape_text(detail).into_owned();
         self.update_spinner();
     }
 
@@ -393,9 +394,12 @@ impl ProvisioningDisplay {
 
     /// Finish with an error message shown on the last step line.
     pub fn finish_error(&self, msg: &str) {
-        let _ = self
-            .mp
-            .println(format!("{} {}", "\u{2717}".red().bold(), msg.red()));
+        let text = escape_text(msg);
+        let _ = self.mp.println(format!(
+            "{} {}",
+            "\u{2717}".red().bold(),
+            text.as_ref().red()
+        ));
         self.spinner.finish_and_clear();
     }
 
@@ -455,12 +459,14 @@ pub fn handle_platform_progress_event(
     }
 
     if let Some(step) = completed_step {
-        let label = event
-            .metadata
-            .get(PROGRESS_COMPLETE_LABEL_KEY)
-            .map_or_else(|| step.completed_label(), String::as_str);
+        let label = escape_text(
+            event
+                .metadata
+                .get(PROGRESS_COMPLETE_LABEL_KEY)
+                .map_or_else(|| step.completed_label(), String::as_str),
+        );
         if let Some(d) = display.as_deref_mut() {
-            d.complete_step_with_label(step, label);
+            d.complete_step_with_label(step, &label);
         } else {
             let ts = format_timestamp(provision_start.elapsed());
             println!("{} {}", ts.dimmed(), label);
@@ -477,6 +483,7 @@ pub fn handle_platform_progress_event(
         if let Some(d) = display {
             d.set_active_detail(detail);
         } else {
+            let detail = escape_text(detail);
             let ts = format_timestamp(provision_start.elapsed());
             if let Some(step) = active_step {
                 println!(
@@ -602,7 +609,7 @@ pub fn provisioning_timeout_message(
 
     if let Some(condition_message) = condition_message.filter(|msg| !msg.is_empty()) {
         message.push_str(". Last reported status: ");
-        message.push_str(condition_message);
+        message.push_str(&escape_text(condition_message));
     }
 
     if resource_requirements.is_some_and(|requirements| requirements.gpu.is_some()) {

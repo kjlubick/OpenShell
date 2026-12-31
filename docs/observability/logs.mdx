@@ -18,6 +18,10 @@ OpenShell produces three kinds of logs for a sandbox. They come from different c
 
 The shorthand in the supervisor log leaves out most of each OCSF record's fields, so do not use the supervisor log as an audit record. This page covers the supervisor log and workload output. For OCSF events, refer to [OCSF Events](/observability/ocsf-events).
 
+`openshell logs` and the TUI display embedded control characters and line
+breaks as visible escapes. Copying logs from the TUI uses the same text
+representation. Structured records retain the original field values.
+
 ## View Logs
 
 ### CLI

@@ -84,6 +84,8 @@ use openshell_core::rpc_error::{
     MUTATION_LOCK_TIMEOUT, SANDBOX_NOT_READY, decode_details, is_mutation_lock_timeout,
 };
 use openshell_core::settings;
+use openshell_core::terminal::TerminalOutput;
+use openshell_core::terminal::escape_text;
 use openshell_core::{ObjectId, ObjectName, ObjectWorkspace};
 use prost::Message;
 use std::borrow::Cow;
@@ -1400,7 +1402,7 @@ async fn sandbox_create_boxed(
                 eprintln!(
                     "{} failed to set approval mode '{approval_mode}' on sandbox '{sandbox_name}': {}\n  retry with: openshell settings set {sandbox_name} proposal_approval_mode {approval_mode}",
                     "warning:".yellow().bold(),
-                    status.message(),
+                    escape_text(status.message()),
                 );
             }
         }
@@ -1572,8 +1574,11 @@ async fn sandbox_create_boxed(
                         if condition.r#type == "Ready"
                             && condition.status.eq_ignore_ascii_case("false")
                         {
-                            last_error_reason =
-                                format!("{}: {}", condition.reason, condition.message);
+                            last_error_reason = format!(
+                                "{}: {}",
+                                escape_text(&condition.reason),
+                                escape_text(&condition.message)
+                            );
                         }
                     }
                     if is_provisional_container_exit(&s) {
@@ -1631,13 +1636,14 @@ async fn sandbox_create_boxed(
                 }
             }
             Some(openshell_core::proto::sandbox_stream_event::Payload::Warning(w)) => {
+                let message = escape_text(&w.message);
                 match &display {
                     ProgressOutput::Interactive(d) => {
-                        d.println(&format!("  {} {}", "!".yellow().bold(), w.message.yellow()));
+                        d.println(&format!("  {} {}", "!".yellow().bold(), message.yellow()));
                     }
                     ProgressOutput::Plain | ProgressOutput::Silent => {
                         let ts = format_timestamp(provision_start.elapsed());
-                        eprintln!("  {} {} {}", ts.dimmed(), "WARN".yellow(), w.message);
+                        eprintln!("  {} {} {}", ts.dimmed(), "WARN".yellow(), message);
                     }
                 }
             }
@@ -2374,8 +2380,8 @@ where
             println!(
                 "  {} {}: {}",
                 label.dimmed(),
-                condition.reason,
-                condition.message
+                escape_text(&condition.reason),
+                escape_text(&condition.message)
             );
         }
     }
@@ -3181,19 +3187,21 @@ pub async fn sandbox_exec_grpc(
     let mut exit_seen = false;
     let stdout = std::io::stdout();
     let stderr = std::io::stderr();
+    let mut stdout_output = TerminalOutput::new(stdout.is_terminal());
+    let mut stderr_output = TerminalOutput::new(stderr.is_terminal());
 
     while let Some(event) = stream.next().await {
         let event = event.into_diagnostic()?;
         match event.payload {
             Some(exec_sandbox_event::Payload::Stdout(out)) => {
-                let mut handle = stdout.lock();
-                handle.write_all(&out.data).into_diagnostic()?;
-                handle.flush().into_diagnostic()?;
+                stdout_output
+                    .write(stdout.lock(), &out.data)
+                    .into_diagnostic()?;
             }
             Some(exec_sandbox_event::Payload::Stderr(err)) => {
-                let mut handle = stderr.lock();
-                handle.write_all(&err.data).into_diagnostic()?;
-                handle.flush().into_diagnostic()?;
+                stderr_output
+                    .write(stderr.lock(), &err.data)
+                    .into_diagnostic()?;
             }
             Some(exec_sandbox_event::Payload::Exit(exit)) => {
                 exit_code = exit.exit_code;
@@ -3845,6 +3853,8 @@ async fn sandbox_exec_streaming_grpc(
     let mut exit_seen = false;
     let stdout = std::io::stdout();
     let stderr = std::io::stderr();
+    let mut stdout_output = TerminalOutput::new(stdout.is_terminal());
+    let mut stderr_output = TerminalOutput::new(stderr.is_terminal());
 
     let mut stdin_reader_done = false;
     loop {
@@ -3882,14 +3892,14 @@ async fn sandbox_exec_streaming_grpc(
         let event = event.into_diagnostic()?;
         match event.payload {
             Some(exec_sandbox_event::Payload::Stdout(out)) => {
-                let mut handle = stdout.lock();
-                handle.write_all(&out.data).into_diagnostic()?;
-                handle.flush().into_diagnostic()?;
+                stdout_output
+                    .write(stdout.lock(), &out.data)
+                    .into_diagnostic()?;
             }
             Some(exec_sandbox_event::Payload::Stderr(err)) => {
-                let mut handle = stderr.lock();
-                handle.write_all(&err.data).into_diagnostic()?;
-                handle.flush().into_diagnostic()?;
+                stderr_output
+                    .write(stderr.lock(), &err.data)
+                    .into_diagnostic()?;
             }
             Some(exec_sandbox_event::Payload::Exit(exit)) => {
                 exit_code = exit.exit_code;
@@ -4351,16 +4361,17 @@ fn sandbox_condition_display_lines(condition: &SandboxCondition) -> Vec<String> 
     let reason = if condition.reason.is_empty() {
         String::new()
     } else {
-        format!(" ({})", condition.reason)
+        format!(" ({})", escape_text(&condition.reason))
     };
     let message = if condition.message.is_empty() {
         String::new()
     } else {
-        format!(" - {}", condition.message)
+        format!(" - {}", escape_text(&condition.message))
     };
     let mut lines = vec![format!(
         "{}: {}{reason}{message}",
-        condition.r#type, condition.status
+        escape_text(&condition.r#type),
+        escape_text(&condition.status)
     )];
     if let Some(transition_time) = &condition.transition_time {
         lines.push(format!("Last transition: {transition_time}"));
@@ -5511,7 +5522,8 @@ fn lifecycle_phase_error(
         let detail = provisioning_blocker_message(sandbox.status.as_ref())
             .unwrap_or_else(|| "sandbox entered Error".to_string());
         return Some(miette!(
-            "{detail} while waiting for {}",
+            "{} while waiting for {}",
+            escape_text(&detail),
             phase_name(target as i32)
         ));
     }
@@ -7259,7 +7271,7 @@ pub async fn sandbox_policy_set(
                         "{} Policy version {} failed to load: {}",
                         "✗".red().bold(),
                         rev.version,
-                        rev.load_error
+                        escape_text(&rev.load_error)
                     );
                     std::process::exit(1);
                 }
@@ -7437,7 +7449,7 @@ pub async fn sandbox_policy_update(
                         "{} Policy version {} failed to load: {}",
                         "✗".red().bold(),
                         rev.version,
-                        rev.load_error
+                        escape_text(&rev.load_error)
                     );
                     std::process::exit(1);
                 }
@@ -7555,7 +7567,7 @@ where
         }
 
         writeln!(stdout, "Version:      {}", rev.version).into_diagnostic()?;
-        writeln!(stdout, "Hash:         {}", rev.policy_hash).into_diagnostic()?;
+        writeln!(stdout, "Hash:         {}", escape_text(&rev.policy_hash)).into_diagnostic()?;
         writeln!(stdout, "Status:       {status:?}").into_diagnostic()?;
         writeln!(stdout, "Active:       {}", inner.active_version).into_diagnostic()?;
         if let Some(created_time) = rev.created_time.as_ref() {
@@ -7575,7 +7587,7 @@ where
             .into_diagnostic()?;
         }
         if !rev.load_error.is_empty() {
-            writeln!(stdout, "Error:        {}", rev.load_error).into_diagnostic()?;
+            writeln!(stdout, "Error:        {}", escape_text(&rev.load_error)).into_diagnostic()?;
         }
 
         if view.includes_policy() {
@@ -7737,7 +7749,7 @@ pub async fn sandbox_policy_get_global(
 
         println!("Scope:        global");
         println!("Version:      {}", rev.version);
-        println!("Hash:         {}", rev.policy_hash);
+        println!("Hash:         {}", escape_text(&rev.policy_hash));
         println!("Status:       {status:?}");
         if let Some(created_time) = rev.created_time.as_ref() {
             println!(
@@ -7964,26 +7976,26 @@ fn print_policy_revision_table(revisions: &[openshell_core::proto::SandboxPolicy
         "VERSION", "HASH", "STATUS", "CREATED"
     );
     for rev in revisions {
-        let status = PolicyStatus::try_from(rev.status).unwrap_or(PolicyStatus::Unspecified);
-        let hash_short = if rev.policy_hash.len() >= 12 {
-            &rev.policy_hash[..12]
-        } else {
-            &rev.policy_hash
-        };
-        let error_short = if rev.load_error.len() > 40 {
-            truncate_status_field(&rev.load_error, 40)
-        } else {
-            rev.load_error.clone()
-        };
-        println!(
-            "{:<8} {:<14} {:<12} {:<24} {}",
-            rev.version,
-            hash_short,
-            format!("{status:?}"),
-            proto_timestamp_ms(rev.created_time.as_ref()),
-            error_short,
-        );
+        println!("{}", format_policy_revision_row(rev));
     }
+}
+
+fn format_policy_revision_row(rev: &openshell_core::proto::SandboxPolicyRevision) -> String {
+    let status = PolicyStatus::try_from(rev.status).unwrap_or(PolicyStatus::Unspecified);
+    let hash_short = &rev.policy_hash[..rev.policy_hash.floor_char_boundary(12)];
+    let error_short = if rev.load_error.len() > 40 {
+        Cow::Owned(truncate_status_field(&rev.load_error, 40))
+    } else {
+        Cow::Borrowed(rev.load_error.as_str())
+    };
+    format!(
+        "{:<8} {:<14} {:<12} {:<24} {}",
+        rev.version,
+        escape_text(hash_short),
+        format!("{status:?}"),
+        proto_timestamp_ms(rev.created_time.as_ref()),
+        escape_text(&error_short),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -8055,7 +8067,7 @@ pub async fn sandbox_logs(
                     print_log_line(&log);
                 }
                 Some(openshell_core::proto::sandbox_stream_event::Payload::Warning(warning)) => {
-                    eprintln!("Warning: {}", warning.message);
+                    eprintln!("Warning: {}", escape_text(&warning.message));
                 }
                 _ => {}
             }
@@ -8106,57 +8118,34 @@ fn format_log_line(log: &openshell_core::proto::SandboxLogLine) -> String {
     } else {
         ""
     };
-    let source = if log.source.is_empty() {
+    let source = escape_text(if log.source.is_empty() {
         "gateway"
     } else {
         &log.source
-    };
+    });
     let timestamp_ms = proto_timestamp_ms(log.event_time.as_ref());
     let secs = timestamp_ms / 1000;
     let millis = timestamp_ms % 1000;
-    if log.fields.is_empty() {
-        format!(
-            "[{secs}.{millis:03}] [{source:<7}] {provenance}[{:<5}] [{}] {}",
-            log.level, log.target, log.message
-        )
-    } else {
-        let mut fields_str = String::new();
-        let mut entries: Vec<_> = log.fields.iter().collect();
-        entries.sort_by_key(|(k, _)| k.as_str());
-        for (k, v) in entries {
-            if !fields_str.is_empty() {
-                fields_str.push(' ');
-            }
-            fields_str.push_str(k);
-            fields_str.push('=');
-            fields_str.push_str(v);
-        }
-        format!(
-            "[{secs}.{millis:03}] [{source:<7}] {provenance}[{:<5}] [{}] {} {}",
-            log.level, log.target, log.message, fields_str
-        )
+    let mut line = format!(
+        "[{secs}.{millis:03}] [{source:<7}] {provenance}[{:<5}] [{}] {}",
+        escape_text(&log.level),
+        escape_text(&log.target),
+        escape_text(&log.message)
+    );
+    let mut entries: Vec<_> = log.fields.iter().collect();
+    entries.sort_by_key(|(key, _)| key.as_str());
+    for (key, value) in entries {
+        line.push(' ');
+        line.push_str(&escape_text(key));
+        line.push('=');
+        line.push_str(&escape_text(value));
     }
+    line
 }
 
 // ---------------------------------------------------------------------------
 // Network rule commands
 // ---------------------------------------------------------------------------
-
-/// Keep review values on one line and preserve printable text, including paths.
-fn rule_review_text(value: &str) -> String {
-    let mut text = String::with_capacity(value.len());
-    for c in value.chars() {
-        // Unicode line separators and bidi controls are outside the C0/C1 sets.
-        if c.is_control()
-            || matches!(c, '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-        {
-            text.extend(c.escape_default());
-        } else {
-            text.push(c);
-        }
-    }
-    text
-}
 
 /// Show network rules for a sandbox.
 pub async fn sandbox_draft_get(
@@ -8182,7 +8171,7 @@ pub async fn sandbox_draft_get(
     let inner = response.into_inner();
 
     if inner.chunks.is_empty() {
-        println!("No network rules for sandbox '{name}'");
+        println!("No network rules for sandbox '{}'", escape_text(name));
         return Ok(());
     }
 
@@ -8200,22 +8189,14 @@ pub async fn sandbox_draft_get(
             "pending" => chunk.status.yellow().to_string(),
             "approved" => chunk.status.green().to_string(),
             "rejected" => chunk.status.red().to_string(),
-            _ => rule_review_text(&chunk.status),
+            _ => escape_text(&chunk.status).into_owned(),
         };
 
-        println!("  {} {}", "Chunk:".dimmed(), rule_review_text(&chunk.id));
+        println!("  {} {}", "Chunk:".dimmed(), escape_text(&chunk.id));
         println!("  {} {}", "Status:".dimmed(), status_colored);
-        println!(
-            "  {} {}",
-            "Rule:".dimmed(),
-            rule_review_text(&chunk.rule_name)
-        );
+        println!("  {} {}", "Rule:".dimmed(), escape_text(&chunk.rule_name));
         if !chunk.binary.is_empty() {
-            println!(
-                "  {} {}",
-                "Binary:".dimmed(),
-                rule_review_text(&chunk.binary)
-            );
+            println!("  {} {}", "Binary:".dimmed(), escape_text(&chunk.binary));
         }
         println!(
             "  {} {:.0}%",
@@ -8225,51 +8206,47 @@ pub async fn sandbox_draft_get(
         println!(
             "  {} {}",
             "Rationale:".dimmed(),
-            rule_review_text(&chunk.rationale)
+            escape_text(&chunk.rationale)
         );
 
         if !chunk.security_notes.is_empty() {
             println!(
                 "  {} {}",
                 "Security:".dimmed(),
-                rule_review_text(&chunk.security_notes).yellow()
+                escape_text(&chunk.security_notes).yellow()
             );
         }
         if !chunk.validation_result.is_empty() {
             println!(
                 "  {} {}",
                 "Prover:".dimmed(),
-                rule_review_text(&chunk.validation_result).cyan()
+                escape_text(&chunk.validation_result).cyan()
             );
         }
         if !chunk.application_error.is_empty() {
             println!(
                 "  {} {}",
                 "Application:".dimmed(),
-                rule_review_text(&chunk.application_error).red()
+                escape_text(&chunk.application_error).red()
             );
         }
         if !chunk.candidate_effective_policy_hash.is_empty() {
             println!(
                 "  {} {:.12}",
                 "Candidate:".dimmed(),
-                rule_review_text(&chunk.candidate_effective_policy_hash)
+                escape_text(&chunk.candidate_effective_policy_hash)
             );
         }
 
         if let Some(ref rule) = chunk.proposed_rule {
-            println!(
-                "  {} {}",
-                "Endpoints:".dimmed(),
-                rule_review_text(&format_endpoints(rule))
-            );
+            println!("  {} {}", "Endpoints:".dimmed(), format_endpoints(rule));
             if !rule.binaries.is_empty() {
-                let bins: Vec<&str> = rule.binaries.iter().map(|b| b.path.as_str()).collect();
-                println!(
-                    "  {} {}",
-                    "Binaries:".dimmed(),
-                    rule_review_text(&bins.join(", "))
-                );
+                let bins: Vec<_> = rule
+                    .binaries
+                    .iter()
+                    .map(|binary| escape_text(&binary.path))
+                    .collect();
+                println!("  {} {}", "Binaries:".dimmed(), bins.join(", "));
             }
         }
 
@@ -8311,7 +8288,7 @@ pub async fn sandbox_draft_approve(
         .chunks
         .into_iter()
         .find(|chunk| chunk.id == chunk_id)
-        .ok_or_else(|| miette::miette!("draft chunk '{chunk_id}' not found"))?
+        .ok_or_else(|| miette::miette!("draft chunk '{}' not found", escape_text(chunk_id)))?
         .review_token;
 
     let response = client
@@ -8329,10 +8306,10 @@ pub async fn sandbox_draft_approve(
 
     let inner = response.into_inner();
     println!(
-        "{} Chunk approved. Policy version: {}, hash: {}",
+        "{} Chunk approved. Policy version: {}, hash: {:.12}",
         "OK".green().bold(),
         inner.policy_version,
-        &inner.policy_hash[..12.min(inner.policy_hash.len())]
+        escape_text(&inner.policy_hash)
     );
 
     Ok(())
@@ -8347,7 +8324,8 @@ fn draft_approval_error(status: Status, name: &str) -> miette::Report {
     {
         return miette::miette!(
             help = format!(
-                "review it with `openshell rule get {name} --status pending`, then approve again"
+                "review it with `openshell rule get {} --status pending`, then approve again",
+                escape_text(name)
             ),
             "the sandbox policy or its inputs changed after this rule was fetched, so the gateway re-evaluated it"
         );
@@ -8489,7 +8467,7 @@ pub async fn sandbox_draft_history(
     let inner = response.into_inner();
 
     if inner.entries.is_empty() {
-        println!("No rule history for sandbox '{name}'");
+        println!("No rule history for sandbox '{}'", escape_text(name));
         return Ok(());
     }
 
@@ -8501,15 +8479,15 @@ pub async fn sandbox_draft_history(
             "proposed" => entry.event_type.yellow().to_string(),
             "approved" => entry.event_type.green().to_string(),
             "rejected" => entry.event_type.red().to_string(),
-            _ => entry.event_type.clone(),
+            _ => escape_text(&entry.event_type).into_owned(),
         };
 
         println!(
             "  {} {} [{}] {}",
             format_optional_epoch_ms(proto_timestamp_ms(entry.event_time.as_ref())).dimmed(),
             event_colored,
-            entry.chunk_id.get(..8).unwrap_or(&entry.chunk_id),
-            entry.description,
+            escape_text(entry.chunk_id.get(..8).unwrap_or(&entry.chunk_id)),
+            escape_text(&entry.description),
         );
     }
 
@@ -8532,10 +8510,11 @@ fn format_endpoint(endpoint: &openshell_core::proto::NetworkEndpoint) -> String 
         .map(u32::to_string)
         .collect::<Vec<_>>()
         .join(",");
+    let host = escape_text(&endpoint.host);
     let host_port = if ports.is_empty() {
-        endpoint.host.clone()
+        host.into_owned()
     } else {
-        format!("{}:{ports}", endpoint.host)
+        format!("{host}:{ports}")
     };
 
     let mut tags: Vec<String> = Vec::new();
@@ -8546,10 +8525,11 @@ fn format_endpoint(endpoint: &openshell_core::proto::NetworkEndpoint) -> String 
     } else {
         endpoint.protocol.as_str()
     };
+    let layer_tag = escape_text(layer_tag);
     if endpoint.protocol.is_empty() || endpoint.protocol.eq_ignore_ascii_case("tcp") {
         return format!("{host_port} [{layer_tag}, no HTTP method/path filter]");
     }
-    tags.push(layer_tag.to_string());
+    tags.push(layer_tag.into_owned());
     let enforcement = match openshell_policy::network_enforcement_mode_to_str(endpoint.enforcement)
     {
         Some("") => "audit (default)".to_string(),
@@ -8567,14 +8547,14 @@ fn format_endpoint(endpoint: &openshell_core::proto::NetworkEndpoint) -> String 
 
     for r in &endpoint.rules {
         if let Some(allow) = &r.allow {
-            let method = non_empty_or(&allow.method, "*");
-            let path = non_empty_or(&allow.path, "*");
+            let method = escape_text(non_empty_or(&allow.method, "*"));
+            let path = escape_text(non_empty_or(&allow.path, "*"));
             tags.push(format!("allow {method} {path}"));
         }
     }
     for r in &endpoint.deny_rules {
-        let method = non_empty_or(&r.method, "*");
-        let path = non_empty_or(&r.path, "*");
+        let method = escape_text(non_empty_or(&r.method, "*"));
+        let path = escape_text(non_empty_or(&r.path, "*"));
         tags.push(format!("deny {method} {path}"));
     }
 
@@ -9277,6 +9257,28 @@ mod tests {
         assert_eq!(unknown[0]["scope"], "global");
         assert_eq!(unknown[0]["status"], "unspecified");
         assert!(unknown[0].get("sandbox").is_none());
+    }
+
+    #[test]
+    fn policy_revision_load_error_escapes_text_and_preserves_json() {
+        let load_error = "failed\u{9d}52;c;eA==\u{9c}\nnext";
+        let revision = SandboxPolicyRevision {
+            version: 7,
+            policy_hash: "0123456789abcdef".into(),
+            status: PolicyStatus::Failed as i32,
+            load_error: load_error.into(),
+            ..Default::default()
+        };
+        assert!(
+            super::format_policy_revision_row(&revision)
+                .ends_with(r"failed\u{9d}52;c;eA==\u{9c}\nnext"),
+            "the policy table should render the load error on one line",
+        );
+        let structured = policy_revision_list_json("sandbox", Some("dev"), &[revision]).unwrap();
+        assert!(
+            structured[0]["load_error"].as_str() == Some(load_error),
+            "the policy JSON should preserve the original load error",
+        );
     }
 
     #[test]
@@ -11494,6 +11496,38 @@ mod tests {
         );
     }
 
+    #[test]
+    fn sandbox_condition_escapes_text_and_preserves_json() {
+        let condition = SandboxCondition {
+            r#type: "Ready\u{202e}".into(),
+            status: "False\nUnknown".into(),
+            reason: "Dependency\u{85}Failed".into(),
+            message: "unavailable\u{1b}]52;c;eA==\u{7}".into(),
+            transition_time: None,
+        };
+        let lines = super::sandbox_condition_display_lines(&condition);
+        let expected = concat!(
+            r"Ready\u{202e}: False\nUnknown (Dependency\u{85}Failed)",
+            r" - unavailable\u{1b}]52;c;eA==\u{7}",
+        );
+        assert!(
+            lines == [expected],
+            "condition fields should be visible on a single line",
+        );
+        let structured = super::sandbox_condition_to_json(&condition);
+        for (name, value) in [
+            ("type", &condition.r#type),
+            ("status", &condition.status),
+            ("reason", &condition.reason),
+            ("message", &condition.message),
+        ] {
+            assert!(
+                structured[name].as_str() == Some(value.as_str()),
+                "condition JSON should preserve {name}",
+            );
+        }
+    }
+
     fn log_line(
         level: &str,
         target: &str,
@@ -11597,8 +11631,7 @@ mod tests {
     }
 
     #[test]
-    fn format_log_line_preserves_message_verbatim() {
-        // OCSF shorthand must pass through unchanged.
+    fn format_log_line_preserves_printable_shorthand() {
         let message = "NET:OPEN [MED] DENIED /usr/bin/curl(4711) -> api.example.com:443";
         let log = log_line("OCSF", "ocsf", message, "sandbox", &[]);
         assert!(format_log_line(&log).ends_with(message));
